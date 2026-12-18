@@ -233,7 +233,7 @@ impl EtagMiddleware {
 
         // A file streamed from disk has no bytes here to hash (the static file
         // middleware sets its own ETag).
-        if response.deferred_file().is_some() {
+        if response.has_streamed_body() {
             return false;
         }
 

@@ -1561,7 +1561,9 @@ fn build_hyper_response_with(
         // describing the representation it omits.
         if key.eq_ignore_ascii_case("transfer-encoding")
             || (key.eq_ignore_ascii_case("content-length")
-                && (file.is_some() || !response.body_bytes().is_empty()))
+                && (file.is_some()
+                    || response.stream_slot().is_some()
+                    || !response.body_bytes().is_empty()))
         {
             continue;
         }
@@ -1571,13 +1573,22 @@ fn build_hyper_response_with(
         builder = builder.header(key.as_str(), value.as_str());
     }
 
-    let body = match file {
+    let channel = if file.is_none() {
+        response.stream_slot().and_then(|slot| slot.take())
+    } else {
+        None
+    };
+    let body = match (file, channel) {
         // hyper takes the length from the body's exact size hint.
-        Some(file) => {
+        (Some(file), _) => {
             metrics.add_bytes_sent(file.remaining());
-            http_body_util::Either::Right(file)
+            http_body_util::Either::Right(http_body_util::Either::Left(file))
         }
-        None => {
+        // Length unknown: hyper sends it chunked (HTTP/1.1) as chunks arrive.
+        (None, Some(rx)) => {
+            http_body_util::Either::Right(http_body_util::Either::Right(body::ChannelBody::new(rx)))
+        }
+        (None, None) => {
             // PERF: Create Bytes directly from slice - avoids intermediate Vec allocation
             let body_slice = response.body_bytes();
             metrics.add_bytes_sent(body_slice.len() as u64);

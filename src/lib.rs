@@ -22,6 +22,7 @@
 #![allow(non_local_definitions)]
 
 // Core modules
+pub mod agent;
 pub mod arena;
 pub mod blueprint;
 pub mod handler;
@@ -971,7 +972,7 @@ impl Cello {
         version: Option<String>,
     ) -> PyResult<()> {
         let title = title.unwrap_or_else(|| "Cello API".to_string());
-        let version = version.unwrap_or_else(|| "1.4.1".to_string());
+        let version = version.unwrap_or_else(|| "1.5.0".to_string());
 
         // The handler code is a constant; title and version are passed in as
         // values (never spliced into source), and HTML-escaped where rendered.
@@ -2718,10 +2719,13 @@ fn graphql_plan(
 
 #[pymodule]
 fn _cello(_py: Python<'_>, m: &PyModule) -> PyResult<()> {
+    // v1.5.0 - Agent SDK native core
+    agent::register(_py, m)?;
     // Core classes
     m.add_class::<Cello>()?;
     m.add_class::<request::Request>()?;
     m.add_class::<response::Response>()?;
+    m.add_class::<response::channel::StreamWriter>()?;
     m.add_class::<middleware::session::PySession>()?;
 
     // Blueprint

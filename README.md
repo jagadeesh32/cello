@@ -195,6 +195,31 @@ See the [ORM](docs/reference/api/orm.md) and [Database](docs/reference/api/datab
 | 🐰 **RabbitMQ** | AMQP messaging with topic exchanges and prefetch control |
 | ☁️ **SQS/SNS** | AWS message queue integration with LocalStack support |
 
+### Agent SDK (v1.5.0, preview)
+
+| Feature | Description |
+|---------|-------------|
+| 🤖 **Agents** | `Agent` + `@tool`: the model calls your Python functions; Anthropic and OpenAI-compatible providers, native streaming and retries |
+| ✅ **Native tool validation** | Tool arguments checked in Rust against the schema built from your type hints |
+| 📡 **Live streaming** | `agent.stream()` sends tokens as SSE; `Response.stream_channel()` for any live stream |
+| 🧠 **Memory & safety** | Threads in memory, Redis or Postgres; guards on tools, confirmation before acting, budgets |
+| 🔌 **MCP** | `app.enable_mcp()` serves tools; `MCPClient` uses remote ones |
+
+```python
+from cello.agent import Agent, tool
+
+@tool
+async def get_order(order_id: int) -> dict:
+    """Look up an order by id."""
+    return {"id": order_id, "status": "shipped"}
+
+support = Agent(provider="anthropic", model="claude-sonnet-5-5", tools=[get_order])
+
+@app.post("/chat")
+async def chat(request):
+    return support.stream(request.json()["message"], request=request)
+```
+
 ### Protocol Support
 
 | Feature | Description |
@@ -318,7 +343,7 @@ app.enable_rabbitmq(RabbitMQConfig(url="amqp://localhost:5672"))
 
 @app.get("/")
 def home(request):
-    return {"status": "ok", "version": "1.4.1", "protocols": ["graphql", "grpc", "kafka", "rabbitmq"]}
+    return {"status": "ok", "version": "1.5.0", "protocols": ["graphql", "grpc", "kafka", "rabbitmq"]}
 
 app.run()
 ```
@@ -356,7 +381,7 @@ app.enable_prometheus(endpoint="/metrics")
 
 @app.get("/")
 def home(request):
-    return {"status": "ok", "version": "1.4.1"}
+    return {"status": "ok", "version": "1.5.0"}
 
 app.run()
 ```
@@ -624,6 +649,13 @@ cargo fmt
 ---
 
 ## 📋 Release History
+
+### v1.5.0 — Native Agents (Dec 2026)
+
+- **Agent SDK (preview):** `cello.agent` with native Anthropic and OpenAI-compatible provider clients (streaming, retries, no GIL), `@tool` schemas from type hints with native argument validation, parallel tool calls, budgets, structured output, memory (in-memory / Redis / Postgres), guards and confirmation for tools, `FakeProvider` for tests
+- **Live streaming responses:** `Response.stream_channel()` streams chunks as they are written (SSE was fully buffered before)
+- **MCP:** `app.enable_mcp()` serves tools over streamable HTTP; `MCPClient` lets agents call remote tools
+- Additive only — no breaking changes. See the [release notes](docs/releases/v1.5.0.md)
 
 ### v1.4.0 — The Native Core (Oct 2026)
 

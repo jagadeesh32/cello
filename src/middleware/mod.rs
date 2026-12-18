@@ -748,7 +748,7 @@ impl CompressionMiddleware {
 
     fn should_compress(&self, response: &Response) -> bool {
         // A file streamed from disk is sent as stored.
-        if response.deferred_file().is_some() || response.body_bytes().len() < self.min_size {
+        if response.has_streamed_body() || response.body_bytes().len() < self.min_size {
             return false;
         }
 

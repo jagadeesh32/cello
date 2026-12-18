@@ -41,7 +41,7 @@ app = App()
 def home(request):
     return {
         "message": "Welcome to Cello!",
-        "version": "1.4.1",
+        "version": "1.5.0",
         "docs": "/docs",
     }
 

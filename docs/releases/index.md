@@ -5,6 +5,7 @@ icon: material/tag-multiple
 tags:
   - Release Notes
   - Changelog
+  - v1.5.0
   - v1.4.1
   - v1.4.0
   - v1.3.0
@@ -15,7 +16,24 @@ tags:
 
 ---
 
-## :material-new-box: Latest Release — v1.4.1
+## :material-new-box: Latest Release — v1.5.0
+
+!!! success "Cello v1.5.0 — Native Agents (December 2026)"
+
+    LLM agents built into the framework, with provider I/O, streaming, retries and tool validation in Rust.
+
+    **Highlights:**
+
+    - :material-robot: **Agent SDK (preview)** — `Agent` + `@tool`, Anthropic and OpenAI-compatible providers, parallel tool calls, budgets, structured output
+    - :material-access-point: **Live streaming** — `agent.stream()` and `Response.stream_channel()` send chunks as they are written
+    - :material-shield-check: **Safe tools** — native argument validation, route guards on tools, confirmation before acting
+    - :material-database: **Memory** — threads in memory, Redis or Postgres
+    - :material-connection: **MCP** — serve your tools with `app.enable_mcp()`, use remote ones with `MCPClient`
+    - :material-check: **Additive only** — no breaking changes
+
+[:material-arrow-right: Read the v1.5.0 release notes](v1.5.0.md)
+
+## Previous Release — v1.4.1
 
 !!! warning "Cello v1.4.1 — Review Fixes (October 2026)"
 

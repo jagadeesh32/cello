@@ -7,6 +7,7 @@
 //! - XML serialization
 //! - Content negotiation helpers
 
+pub mod channel;
 pub mod streaming;
 pub mod xml;
 
@@ -37,6 +38,8 @@ pub enum ResponseBody {
     File(String),
     /// Marker for chunked transfer
     Chunked,
+    /// Body fed by a `StreamWriter` (`Response.stream_channel`)
+    Channel(channel::ChannelSlot),
 }
 
 // ============================================================================
@@ -97,6 +100,38 @@ impl Response {
             },
             extra_headers: Vec::new(),
         }
+    }
+
+    /// Create a streaming response and the writer that feeds it.
+    ///
+    /// Returns `(response, writer)`. Return the response from the handler and
+    /// keep writing with `await writer.send(chunk)` from a task on the event
+    /// loop; call `writer.close()` to end it. For `text/event-stream` the SSE
+    /// headers (`Cache-Control: no-cache`, `X-Accel-Buffering: no`) are set.
+    #[staticmethod]
+    #[pyo3(signature = (content_type="text/event-stream", status=200, buffer=64))]
+    pub fn stream_channel(
+        py: Python<'_>,
+        content_type: &str,
+        status: u16,
+        buffer: usize,
+    ) -> PyResult<(Self, Py<channel::StreamWriter>)> {
+        let (writer, slot) = channel::channel(buffer);
+        let mut headers = HashMap::new();
+        headers.insert("Content-Type".to_string(), content_type.to_string());
+        if content_type.starts_with("text/event-stream") {
+            headers.insert("Cache-Control".to_string(), "no-cache".to_string());
+            headers.insert("X-Accel-Buffering".to_string(), "no".to_string());
+        }
+        let response = Response {
+            status,
+            headers,
+            body: Vec::new(),
+            content_type: content_type.to_string(),
+            body_type: ResponseBody::Channel(slot),
+            extra_headers: Vec::new(),
+        };
+        Ok((response, Py::new(py, writer)?))
     }
 
     /// Create a JSON response.
@@ -461,6 +496,25 @@ impl Response {
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(key))
             .map(|(_, v)| v.as_str())
+    }
+
+    /// The channel feeding a streaming body, if this response has one.
+    pub fn stream_slot(&self) -> Option<&channel::ChannelSlot> {
+        match &self.body_type {
+            ResponseBody::Channel(slot) => Some(slot),
+            _ => None,
+        }
+    }
+
+    /// `True` when the body is not in `body_bytes()` but streamed by the
+    /// server (a deferred file or a channel). Middleware that rewrites or
+    /// stores bodies (compression, ETag, cache) must leave these alone.
+    #[inline]
+    pub fn has_streamed_body(&self) -> bool {
+        matches!(
+            self.body_type,
+            ResponseBody::File(_) | ResponseBody::Channel(_)
+        )
     }
 
     /// Get the body bytes (internal use).

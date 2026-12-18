@@ -163,6 +163,7 @@ from cello._cello import (
     Response,
     SseEvent,
     SseStream,
+    StreamWriter,
     UploadedFile,
     Cello,
     WebSocket,
@@ -346,6 +347,7 @@ __all__ = [
     "WebSocketMessage",
     "SseEvent",
     "SseStream",
+    "StreamWriter",
     "FormData",
     "UploadedFile",
     # Advanced Configuration
@@ -426,7 +428,7 @@ __all__ = [
     "validate_rate_limit_config",
     "validate_tls_config",
 ]
-__version__ = "1.4.1"
+__version__ = "1.5.0"
 
 
 class Blueprint:
@@ -1194,7 +1196,7 @@ class App:
         """
         self._app.invalidate_cache(tags)
 
-    def enable_openapi(self, title: str = "Cello API", version: str = "1.4.1"):
+    def enable_openapi(self, title: str = "Cello API", version: str = "1.5.0"):
         """
         Enable OpenAPI documentation endpoints.
 
@@ -1205,7 +1207,7 @@ class App:
 
         Args:
             title: API title (default: "Cello API")
-            version: API version (default: "1.4.1")
+            version: API version (default: "1.5.0")
         """
         # Store for closure
         api_title = title
@@ -1730,6 +1732,37 @@ class App:
             ))
         """
         self._app.enable_health_checks(config)
+
+    def enable_mcp(self, path: str = "/mcp", tools=(), guards: list = None, **options):
+        """Serve tools over the Model Context Protocol (streamable HTTP).
+
+        Any MCP client (Claude, IDEs, other agents) can then list and call
+        them. ``guards`` protect the endpoint like any route; each tool's own
+        guards are checked too. Preview in 1.5.0.
+
+        Args:
+            path: Endpoint path (POST for JSON-RPC; GET returns 405).
+            tools: ``@tool`` functions (``cello.agent.tool``) or plain functions.
+            guards: Guards for the whole endpoint.
+            **options: ``name``, ``version``, ``instructions``,
+                ``allowed_origins``, ``tool_timeout``, ``max_result_chars``.
+
+        Returns:
+            dict: The registered tools by name.
+
+        Example:
+            from cello.agent import tool
+
+            @tool
+            def add(a: int, b: int) -> int:
+                \"\"\"Add two numbers.\"\"\"
+                return a + b
+
+            app.enable_mcp("/mcp", tools=[add])
+        """
+        from cello.agent import serve_mcp
+
+        return serve_mcp(self, path, tools=tools, guards=guards, **options)
 
     def enable_graphql(self, config: "GraphQLConfig" = None, schema=None):
         """

@@ -14,7 +14,9 @@ use std::task::{Context, Poll};
 use tokio_util::io::ReaderStream;
 
 /// The body type every response is built with.
-pub type ResBody = Either<Full<Bytes>, FileBody>;
+pub type ResBody = Either<Full<Bytes>, Either<FileBody, ChannelBody>>;
+
+pub use crate::response::channel::ChannelBody;
 
 /// Wrap a buffer.
 #[inline]

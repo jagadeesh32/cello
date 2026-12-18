@@ -224,6 +224,8 @@ nav:
       - Response Types: features/core/responses.md
       - Blueprints: features/core/blueprints.md
       - Async Support: features/core/async.md
+    - AI:
+      - Agents & MCP (preview): features/ai/agents.md
     - Middleware:
       - Overview: features/middleware/overview.md
       - CORS: features/middleware/cors.md
@@ -375,6 +377,8 @@ nav:
 
   - Release Notes:
     - releases/index.md
+    - v1.5.0: releases/v1.5.0.md
+    - v1.5.0 (design plan): releases/v1.5.0-plan.md
     - v1.4.1: releases/v1.4.1.md
     - v1.4.0: releases/v1.4.0.md
     - v1.4.0 (design plan): releases/v1.4.0-plan.md

@@ -37,7 +37,7 @@ hide:
 [:material-package-variant: PyPI](https://pypi.org/project/cello-framework/){ .md-button }
 
 <div class="hero-badges">
-  <code class="badge-version">v1.4.1</code>
+  <code class="badge-version">v1.5.0</code>
   <code class="badge-tests">464 tests passing</code>
   <code class="badge-license">MIT License</code>
   <code class="badge-python">Python 3.12+</code>
@@ -360,9 +360,15 @@ Everything below is built in and runs on the Rust hot path:
 
 <!-- ===== WHAT'S NEW ===== -->
 
-## :material-creation: What's New in v1.4.1
+## :material-creation: What's New in v1.5.0
 
 <div class="whats-new-box" markdown>
+
+!!! tip "v1.5.0 — Native Agents (preview)"
+
+    Build LLM agents inside your Cello app: `Agent` + `@tool` turn your Python functions into tools a model can call. Provider calls, token streaming, retries and tool-argument validation run natively in Rust. Stream answers live over SSE with `agent.stream()`, keep conversations in memory, Redis or Postgres, protect tools with route guards and confirmation, and serve them to any MCP client with `app.enable_mcp()`.
+
+    [:material-robot: Agents guide](features/ai/agents.md){ .md-button } [:material-tag: v1.5.0 Release Notes](releases/v1.5.0.md){ .md-button }
 
 !!! tip "v1.4.1 — Security hardening"
 

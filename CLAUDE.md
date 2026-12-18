@@ -4,7 +4,7 @@
 
 **Cello** is an ultra-fast, Rust-powered Python async web framework designed to achieve C-level performance on the hot path while maintaining Python's developer experience. It combines a modern feature set with a pure Rust implementation for maximum performance.
 
-**Version:** 1.4.1
+**Version:** 1.5.0
 **License:** MIT
 **Python Requirement:** 3.12+
 **Author:** Jagadeesh Katla
@@ -48,6 +48,7 @@ Request → Rust HTTP Engine → Python Handler → Rust Response
 /home/vrinda/cello/
 ├── src/                           # Rust source (23K+ lines, 45 files)
 │   ├── lib.rs                     # PyO3 module entry point
+│   ├── agent/                     # Agent SDK native core (v1.5.0): providers, validation
 │   ├── router.rs                  # Radix-tree routing (matchit)
 │   ├── handler.rs                 # Handler registry & caching
 │   ├── request/                   # HTTP request handling
@@ -346,6 +347,13 @@ def handle_value_error(request, exc):
 
 ## Version History
 
+- **v1.5.0**: Native Agents — Agent SDK `cello.agent` (**preview**), live streaming responses, MCP. Additive only. Notes: `docs/releases/v1.5.0.md` (design: `v1.5.0-plan.md`, with a "departed from the plan" table). Guide: `docs/features/ai/agents.md`. Example: `examples/agent_demo.py` (falls back to a scripted `FakeProvider` without `ANTHROPIC_API_KEY`). Verification: full suite **1368 pass** (`pytest --asyncio-mode=auto`; needs `pyjwt` + `pydantic` installed or 5 tests skip); Rust `cargo test --lib` 390 pass + the same 6 pre-existing failures.
+  - **Native core** (`src/agent/`): `provider.rs` — Anthropic Messages + OpenAI Chat Completions (and compatible servers via `base_url`) on reqwest, incremental `SseParser`, `Accumulator` builds the neutral message (text / `tool_call` / thinking-with-signature / raw blocks) and emits `text_delta`/`tool_call_start`; retries 408/409/429/5xx/529 + connect errors with jittered backoff and `retry-after(-ms)` only before output; errors never include the key. `validate.rs` — JSON Schema subset (type, enum, const, properties/required/additionalProperties, items, min/max*, pattern, anyOf/oneOf/allOf, local `$ref`). `mod.rs` — `_cello.AgentProvider` (`complete`, `stream` → `AgentStream` async iterator, producer task spawned via new `async_bridge::spawn`, aborted on drop), `ToolSchema`, `AgentProviderError(message, status, retryable)`.
+  - **Neutral format**: request `{model, max_tokens, system, temperature, messages, tools, tool_choice, extra}`; blocks `text`, `tool_call{id,name,input}`, `tool_result{tool_call_id,content,is_error}`; message `{id, model, content, stop_reason (Anthropic names), usage}`. `extra` is merged into the provider body unchanged.
+  - **Python** (`python/cello/agent/`): `_tools.py` (`@tool`, schema from hints/docstring incl. dataclass/TypedDict/Pydantic `$defs`, `ToolContext` param excluded, `run_tool` = validate → guards → timeout → stringify/cap, shared by the loop and MCP), `_agent.py` (`Agent.run/events/stream`, `Budget`, confirmation via `pending` + `approve/deny`, structured output via a validated `final_answer` tool, OTel spans if installed, `stats`), `_memory.py` (`InMemoryStore` LRU, `RedisStore`, `PostgresStore`, `trim_history` cuts only at user turns), `_mcp.py` (`serve_mcp`/`App.enable_mcp`, JSON-RPC, Origin check, confirmation tools refused; `MCPClient` handles JSON or SSE replies + `Mcp-Session-Id`), `testing.py` (`FakeProvider`, `tool_call`, `reply`). The loop is orchestrated in Python (deliberate departure from the plan).
+  - **Streaming responses**: `src/response/channel.rs` — `Response.stream_channel(content_type, status, buffer)` → `(Response, StreamWriter)`; `ResponseBody::Channel(ChannelSlot)`; server body type is now `Either<Full, Either<FileBody, ChannelBody>>` (`src/server/body.rs`), receiver taken in `build_hyper_response_with`, no `Content-Length`. `Response::has_streamed_body()` (file or channel) replaces `deferred_file()` in compression/ETag/cache.
+  - **Tests**: `tests/test_agent.py` (31): FakeProvider loop tests, native providers against a local Cello app that speaks the Anthropic/OpenAI SSE formats (incl. 401 and 529-retry), incremental `stream_channel` delivery, `Agent.stream` SSE, MCP server + client. Rust unit tests in `channel.rs`, `validate.rs`, `provider.rs` (16).
+  - **Known follow-ups**: no paired benchmark yet after the body-type change; cost budgets, history summarisation, background agents, Prometheus agent metrics deferred; MCP tools only; `InMemoryStore` is per process.
 - **v1.4.1**: Review fixes — every finding in `CODE_REVIEW.md` (S1–S8, B1–B7, P1–P3) addressed. Full notes and the list of deliberate behavior changes: `docs/releases/v1.4.1.md`. Verification: full suite **1325 pass** (`pytest --asyncio-mode=auto`; new `tests/test_review_fixes.py`). `cargo test --lib` now links with `RUSTFLAGS="-C link-arg=-L<libdir> -C link-arg=-lpython3.13 -C link-arg=-Wl,-rpath,<libdir>"` (libdir from `sysconfig LIBDIR`): 362 pass, 6 pre-existing failures (also fail on the 1.4.0 tree). Perf (paired, same interpreter): control route ≈ −5% (cost = new default 30 s header-read timer; −3%/noise without it), ORM/validate within noise; overflow checks measured free. Python guard rejections now 401/403 (were 500 + exception text).
   - **Request pipeline** (`src/server/mod.rs`): unrouted owned paths (`/health*`, `/metrics`, `/graphql`) run the full chain with path owners deferred (`execute_before_deferring_owners`); genuine misses still fast-404. Early responses (stop/error/guard/cache HIT/unrouted) go through `finish_early` → `execute_after_lenient` (all sync `after` hooks) and are tagged `EARLY_RESPONSE_KEY` so the circuit breaker ignores them. `build_hyper_response` drops `Content-Length`/`Transfer-Encoding` (hyper frames `Full` bodies) and emits `Response::extra_headers` (repeatable `Set-Cookie` via `append_header`). Duplicate request headers are joined. Static/sendfile bodies are deferred (`Response::defer_file_body`) and read with `tokio::fs` in `open_deferred_body` (streamed as `FileBody` over 1 MiB).
   - **Client identity**: `src/server/proxy.rs` (`Cidr`, per-app `TrustedProxies::resolve_client`); `Request.remote_addr`/`client_addr`/`from_trusted_proxy`; `X-Forwarded-*` honoured only from trusted peers (`App.set_trusted_proxies`). `RateLimitConfig.key_by` honoured (`ip`/`user`/`api_key`/`header:<n>`); stores swept every 4096 checks.
@@ -421,6 +429,10 @@ def handle_value_error(request, exc):
 - **v0.1.0**: Initial release with basic HTTP routing
 
 ## Roadmap (Post-1.0.1 Features)
+
+### v1.5.0 — Native Agents (shipped as a preview; design: `docs/releases/v1.5.0-plan.md`)
+- Native Agent SDK (`cello.agent`, preview): Rust provider clients (Anthropic, OpenAI-compatible) on `http_client`, `@tool` with schemas from the schema registry and native argument validation, Rust tool-call loop, SSE token streaming, memory stores (in-memory/Redis/Postgres), MCP serve/consume, budgets/guards/OTel spans, `FakeProvider` for tests
+- Deferred to a later release: `cello migrate` out of experimental, multi-tenancy, OAuth2/OIDC relying party, agent cost budgets, history summarisation, background agents, Prometheus agent metrics
 
 ### Planned for v1.1.0+
 - OAuth2/OIDC Provider

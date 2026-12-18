@@ -429,3 +429,12 @@ pub fn ready(py: Python<'_>, value: PyObject) -> PyResult<&PyAny> {
     fut.call_method1("set_result", (value,))?;
     Ok(fut)
 }
+
+/// Spawn a detached task on the `cello-io` runtime (for producers that outlive
+/// one awaitable, such as a streamed LLM response feeding a channel).
+pub fn spawn<F>(fut: F) -> PyResult<tokio::task::JoinHandle<()>>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    Ok(io_handle()?.spawn(fut))
+}

@@ -514,7 +514,7 @@ impl CacheMiddleware {
     /// Check if response should be cached.
     fn should_cache_response(&self, response: &Response) -> bool {
         if !self.config.status_codes.contains(&response.status)
-            || response.deferred_file().is_some()
+            || response.has_streamed_body()
             || response.body_bytes().len() > self.config.max_entry_size
         {
             return false;
