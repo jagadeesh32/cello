@@ -579,6 +579,10 @@ impl Server {
         let max_header_size = self.config.max_header_size;
         let max_requests_per_connection = self.config.max_requests_per_connection;
         let max_connections = self.config.max_connections as u64;
+        let tcp_nodelay = self.config.tcp_nodelay;
+        // `keep_alive: None` turns persistent connections off. The duration
+        // itself is not a hyper setting; `idle_timeout` closes idle ones.
+        let keep_alive = self.config.keep_alive.is_some();
 
         let mut shutdown_rx = shutdown.subscribe();
 
@@ -640,8 +644,10 @@ impl Server {
                                 continue;
                             }
 
-                            // PERF: Apply TCP_NODELAY to reduce latency for small responses
-                            let _ = stream.set_nodelay(true);
+                            // PERF: TCP_NODELAY (default on) reduces latency for small responses
+                            if tcp_nodelay {
+                                let _ = stream.set_nodelay(true);
+                            }
                             let peer_ip = peer_addr.ip();
 
                             let io = TokioIo::new(stream);
@@ -700,18 +706,19 @@ impl Server {
                                     let track = svc_track.clone();
 
                                     async move {
-                                        shutdown.request_started();
-                                        // Decrements on drop too: a request future
-                                        // dropped mid-flight (client gone) must not
-                                        // leave the idle watchdog thinking it runs.
+                                        // Ends the request's accounting (drain
+                                        // count, idle in-flight, latency) on drop:
+                                        // when this future is dropped mid-flight
+                                        // (client gone), or — for a streamed body
+                                        // — when the body finishes.
                                         let watch_idle = idle_timeout.is_some();
-                                        let _in_flight = track
-                                            .as_ref()
-                                            .filter(|_| watch_idle)
-                                            .map(|t| InFlight::enter(t.clone()));
-                                        let start = Instant::now();
+                                        let guard = RequestGuard::enter(
+                                            shutdown,
+                                            metrics.clone(),
+                                            track.as_ref().filter(|_| watch_idle).cloned(),
+                                        );
 
-                                        let result = handle_request(
+                                        let mut result = handle_request(
                                             req,
                                             peer_ip,
                                             &proxies,
@@ -729,14 +736,15 @@ impl Server {
                                         )
                                         .await;
 
-                                        metrics.record_latency(start.elapsed());
-                                        shutdown.request_finished();
+                                        match result.as_mut().map(|r| r.body_mut()) {
+                                            Ok(http_body_util::Either::Right(streamed)) => {
+                                                streamed.attach(guard)
+                                            }
+                                            _ => drop(guard),
+                                        }
                                         let Some(track) = track else {
                                             return result;
                                         };
-                                        if watch_idle {
-                                            track.touch();
-                                        }
 
                                         // Ask hyper to close the connection once the
                                         // per-connection request budget is spent.
@@ -745,6 +753,10 @@ impl Server {
                                             && n >= max_requests_per_connection as u64
                                         {
                                             return result.map(|mut resp| {
+                                                // A 101 must keep `Connection: Upgrade`.
+                                                if resp.status() == StatusCode::SWITCHING_PROTOCOLS {
+                                                    return resp;
+                                                }
                                                 resp.headers_mut().insert(
                                                     hyper::header::CONNECTION,
                                                     hyper::header::HeaderValue::from_static("close"),
@@ -760,7 +772,7 @@ impl Server {
                                 // PERF: Enable keep-alive and pipelining for better throughput.
                                 // header_read_timeout guards against Slowloris (slow header send).
                                 let mut builder = http1::Builder::new();
-                                builder.keep_alive(true).pipeline_flush(true);
+                                builder.keep_alive(keep_alive).pipeline_flush(true);
                                 if let Some(t) = read_header_timeout {
                                     // hyper 1.x requires an explicit timer for
                                     // header_read_timeout; without it the
@@ -886,19 +898,46 @@ async fn idle_watchdog(
     }
 }
 
-/// In-flight request guard (decrements on drop, including a dropped future).
-struct InFlight(Arc<ConnTrack>);
+/// Per-request accounting, ended on drop: the shutdown drain count, the idle
+/// watchdog's in-flight count and the latency sample. Dropping it (rather than
+/// decrementing at the end of the service future) keeps the counts right when
+/// the future is dropped mid-flight (client gone), and lets a streamed body
+/// carry it until the last byte is sent.
+pub(crate) struct RequestGuard {
+    shutdown: Arc<ShutdownCoordinator>,
+    metrics: Arc<ServerMetrics>,
+    start: Instant,
+    /// Set only when the idle watchdog is on.
+    idle_track: Option<Arc<ConnTrack>>,
+}
 
-impl InFlight {
-    fn enter(track: Arc<ConnTrack>) -> Self {
-        track.in_flight.fetch_add(1, Ordering::Relaxed);
-        InFlight(track)
+impl RequestGuard {
+    fn enter(
+        shutdown: Arc<ShutdownCoordinator>,
+        metrics: Arc<ServerMetrics>,
+        idle_track: Option<Arc<ConnTrack>>,
+    ) -> Self {
+        shutdown.request_started();
+        if let Some(t) = &idle_track {
+            t.in_flight.fetch_add(1, Ordering::Relaxed);
+        }
+        RequestGuard {
+            shutdown,
+            metrics,
+            start: Instant::now(),
+            idle_track,
+        }
     }
 }
 
-impl Drop for InFlight {
+impl Drop for RequestGuard {
     fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(1, Ordering::Relaxed);
+        self.metrics.record_latency(self.start.elapsed());
+        if let Some(t) = &self.idle_track {
+            t.touch();
+            t.in_flight.fetch_sub(1, Ordering::Relaxed);
+        }
+        self.shutdown.request_finished();
     }
 }
 
@@ -1032,9 +1071,11 @@ async fn open_deferred_body(response: &mut Response) -> Option<FileBody> {
 /// Complete a WebSocket handshake for a registered WebSocket path. The sync
 /// middleware chain runs first, so authentication, rate limits and CORS apply
 /// to the upgrade exactly as to an HTTP route.
+#[allow(clippy::too_many_arguments)]
 async fn websocket_upgrade(
     mut req: HyperRequest<Incoming>,
     route: crate::websocket::WebSocketRoute,
+    params: HashMap<String, String>,
     peer_ip: IpAddr,
     proxies: &proxy::TrustedProxies,
     middleware: &Arc<MiddlewareChain>,
@@ -1058,7 +1099,7 @@ async fn websocket_upgrade(
     let mut request = Request::from_http(
         "GET".to_owned(),
         uri.path().to_owned(),
-        HashMap::new(),
+        params,
         parse_query(uri.query().unwrap_or("")),
         headers,
         Vec::new(),
@@ -1078,10 +1119,21 @@ async fn websocket_upgrade(
     } else {
         request.headers.get("host")
     };
+    // The scheme is known only from a trusted proxy (no native TLS).
+    let secure = if from_trusted_proxy {
+        request
+            .headers
+            .get("x-forwarded-proto")
+            .and_then(|p| p.split(',').next())
+            .map(|p| p.trim().eq_ignore_ascii_case("https"))
+    } else {
+        None
+    };
     if !crate::websocket::origin_allowed(
         request.headers.get("origin").map(String::as_str),
         host.map(String::as_str),
         &route.allowed_origins,
+        secure,
     ) {
         let response = Response::error(403, "Forbidden: WebSocket origin not allowed");
         return finish_early(middleware, &mut request, response, metrics).await;
@@ -1089,6 +1141,21 @@ async fn websocket_upgrade(
 
     if !middleware.is_empty() {
         match middleware.execute_before(&mut request) {
+            Ok(MiddlewareAction::Continue) => {}
+            Ok(MiddlewareAction::Stop(response)) => {
+                return finish_early(middleware, &mut request, response, metrics).await;
+            }
+            Err(e) => {
+                metrics.inc_errors();
+                let response = Response::error(e.status, &e.message);
+                return finish_early(middleware, &mut request, response, metrics).await;
+            }
+        }
+    }
+
+    // Async middleware too, as for an HTTP route.
+    if !middleware.is_async_empty() {
+        match middleware.execute_before_async(&mut request).await {
             Ok(MiddlewareAction::Continue) => {}
             Ok(MiddlewareAction::Stop(response)) => {
                 return finish_early(middleware, &mut request, response, metrics).await;
@@ -1173,9 +1240,9 @@ async fn handle_request(
     // WebSocket upgrade for a registered WebSocket path.
     if let Some(ws) = websockets {
         if method == hyper::Method::GET && crate::websocket::is_upgrade_request(req.headers()) {
-            if let Some(route) = ws.get(path) {
+            if let Some((route, params)) = ws.lookup(path) {
                 return websocket_upgrade(
-                    req, route, peer_ip, proxies, middleware, guards, metrics,
+                    req, route, params, peer_ip, proxies, middleware, guards, metrics,
                 )
                 .await;
             }
@@ -1191,7 +1258,20 @@ async fn handle_request(
     // rate limiting and security headers apply to them as to any route. A
     // genuine miss still fast-404s before auth (no 404→401 route-existence leak).
     let unrouted = route_match.is_none();
-    if unrouted {
+    // A CORS preflight (`OPTIONS` + `Origin` + `Access-Control-Request-Method`)
+    // for a path that exists under another method: apps rarely register
+    // OPTIONS routes, so it runs the chain in normal priority order, where the
+    // CORS middleware (priority -100, before auth) answers it. Without CORS
+    // middleware it still ends in 404 below.
+    let cors_preflight = unrouted
+        && method == hyper::Method::OPTIONS
+        && req.headers().contains_key(hyper::header::ORIGIN)
+        && req
+            .headers()
+            .contains_key(hyper::header::ACCESS_CONTROL_REQUEST_METHOD)
+        && !middleware.is_empty()
+        && router.has_path(path);
+    if unrouted && !cors_preflight {
         let prometheus_owns = prometheus.read().as_ref().is_some_and(|p| p.serves(path));
         if !prometheus_owns && !middleware.has_unrouted(method_str, path) {
             let response = Response::not_found(&format!("Not Found: {method_str} {path}"));
@@ -1289,12 +1369,34 @@ async fn handle_request(
 
     // PERF: Skip middleware execution if no middleware registered
     if !middleware.is_empty() {
-        let result = if unrouted {
+        let result = if unrouted && !cors_preflight {
             middleware.execute_before_deferring_owners(&mut request)
         } else {
             middleware.execute_before(&mut request)
         };
         match result {
+            Ok(MiddlewareAction::Continue) => {}
+            Ok(MiddlewareAction::Stop(response)) => {
+                return finish_early(middleware, &mut request, response, metrics).await;
+            }
+            Err(e) => {
+                metrics.inc_errors();
+                let response = Response::error(e.status, &e.message);
+                return finish_early(middleware, &mut request, response, metrics).await;
+            }
+        }
+    }
+
+    // App-level guards protect the unrouted endpoints that expose data — the
+    // Prometheus `/metrics` endpoint and path-owning async middleware such as
+    // `/graphql` — exactly like a route: after authentication (sync chain
+    // above), before anything serves the request. Health checks are
+    // deliberately exempt: they are sync path owners answered in the chain
+    // above, before this point, so liveness/readiness probes (which carry no
+    // credentials) keep working when guards require a role.
+    if unrouted && !cors_preflight && guards.has_guards() {
+        use crate::middleware::Middleware;
+        match Middleware::before(&**guards, &mut request) {
             Ok(MiddlewareAction::Continue) => {}
             Ok(MiddlewareAction::Stop(response)) => {
                 return finish_early(middleware, &mut request, response, metrics).await;
@@ -1364,12 +1466,14 @@ async fn handle_request(
         use crate::middleware::{Middleware, MiddlewareAction};
         match Middleware::before(&**guards, &mut request) {
             Ok(MiddlewareAction::Continue) => {}
-            Ok(MiddlewareAction::Stop(response)) => {
+            Ok(MiddlewareAction::Stop(mut response)) => {
+                prometheus_after(prometheus, &request, &mut response);
                 return finish_early(middleware, &mut request, response, metrics).await;
             }
             Err(e) => {
                 metrics.inc_errors();
-                let response = Response::error(e.status, &e.message);
+                let mut response = Response::error(e.status, &e.message);
+                prometheus_after(prometheus, &request, &mut response);
                 return finish_early(middleware, &mut request, response, metrics).await;
             }
         }
@@ -1379,7 +1483,9 @@ async fn handle_request(
     let has_after_middleware = !middleware.is_empty() || !middleware.is_async_empty();
 
     // PERF: Create lightweight request for after-middleware (no body copy)
-    let after_request = if has_after_middleware {
+    // Prometheus' `after` needs the real method/path too: with an empty
+    // default request it decremented the in-progress gauge under other labels.
+    let after_request = if has_after_middleware || prometheus.read().is_some() {
         Some(request.clone_without_body())
     } else {
         None
@@ -1392,8 +1498,16 @@ async fn handle_request(
             Ok(r) => r,
             Err(_) => {
                 metrics.inc_errors();
-                let response = Response::error(504, "Gateway Timeout: handler exceeded time limit");
-                return build_hyper_response(&response, metrics);
+                let mut response =
+                    Response::error(504, "Gateway Timeout: handler exceeded time limit");
+                // The 504 still gets the `after` hooks (security/CORS headers)
+                // and closes the Prometheus in-progress gauge.
+                let mut request = after_request.unwrap_or_default();
+                prometheus_after(prometheus, &request, &mut response);
+                if !has_after_middleware {
+                    return build_hyper_response(&response, metrics);
+                }
+                return finish_early(middleware, &mut request, response, metrics).await;
             }
         },
         None => invoke_fut.await,
@@ -1415,11 +1529,7 @@ async fn handle_request(
                         .status(StatusCode::OK)
                         .header("Content-Type", "application/json")
                         .body(body::full(bytes))
-                        .unwrap_or_else(|_| {
-                            HyperResponse::new(body::full(Bytes::from_static(
-                                b"Internal Server Error",
-                            )))
-                        });
+                        .unwrap_or_else(|_| internal_error_response());
                     return Ok(hyper_resp);
                 }
                 _ => {}
@@ -1493,12 +1603,14 @@ async fn handle_request(
             .await
         {
             Ok(MiddlewareAction::Continue) => {}
-            Ok(MiddlewareAction::Stop(new_response)) => {
+            Ok(MiddlewareAction::Stop(mut new_response)) => {
+                prometheus_after(prometheus, &request, &mut new_response);
                 return build_hyper_response(&new_response, metrics);
             }
             Err(e) => {
                 metrics.inc_errors();
-                let error_response = Response::error(e.status, &e.message);
+                let mut error_response = Response::error(e.status, &e.message);
+                prometheus_after(prometheus, &request, &mut error_response);
                 return build_hyper_response(&error_response, metrics);
             }
         }
@@ -1507,27 +1619,37 @@ async fn handle_request(
     if !middleware.is_empty() {
         match middleware.execute_after(&request, &mut response) {
             Ok(MiddlewareAction::Continue) => {}
-            Ok(MiddlewareAction::Stop(new_response)) => {
+            Ok(MiddlewareAction::Stop(mut new_response)) => {
+                prometheus_after(prometheus, &request, &mut new_response);
                 return build_hyper_response(&new_response, metrics);
             }
             Err(e) => {
                 metrics.inc_errors();
-                let error_response = Response::error(e.status, &e.message);
+                let mut error_response = Response::error(e.status, &e.message);
+                prometheus_after(prometheus, &request, &mut error_response);
                 return build_hyper_response(&error_response, metrics);
             }
         }
     }
 
-    // PERF: Only run Prometheus after if configured
-    {
-        let prom_guard = prometheus.read();
-        if let Some(ref p) = *prom_guard {
-            use crate::middleware::Middleware;
-            let _ = p.after(&request, &mut response);
-        }
-    }
+    prometheus_after(prometheus, &request, &mut response);
 
     build_hyper_response_with(&response, metrics, file)
+}
+
+/// Prometheus `after` (request count, duration, in-progress gauge). Called on
+/// every exit taken after its `before` ran, so the gauge cannot leak.
+#[inline]
+fn prometheus_after(
+    prometheus: &parking_lot::RwLock<Option<crate::middleware::prometheus::PrometheusMiddleware>>,
+    request: &Request,
+    response: &mut Response,
+) {
+    let prom_guard = prometheus.read();
+    if let Some(ref p) = *prom_guard {
+        use crate::middleware::Middleware;
+        let _ = p.after(request, response);
+    }
 }
 
 /// Build a Hyper response from our Response type.
@@ -1570,6 +1692,12 @@ fn build_hyper_response_with(
         builder = builder.header(key.as_str(), value.as_str());
     }
     for (key, value) in response.extra_headers() {
+        // Same framing rule as above: hyper owns the message length.
+        if key.eq_ignore_ascii_case("transfer-encoding")
+            || key.eq_ignore_ascii_case("content-length")
+        {
+            continue;
+        }
         builder = builder.header(key.as_str(), value.as_str());
     }
 
@@ -1580,14 +1708,15 @@ fn build_hyper_response_with(
     };
     let body = match (file, channel) {
         // hyper takes the length from the body's exact size hint.
-        (Some(file), _) => {
-            metrics.add_bytes_sent(file.remaining());
-            http_body_util::Either::Right(http_body_util::Either::Left(file))
-        }
+        // Streamed bodies count their bytes frame by frame as they are sent.
+        (Some(file), _) => http_body_util::Either::Right(
+            body::StreamedBody::file(file).count_into(metrics.bytes_sent.clone()),
+        ),
         // Length unknown: hyper sends it chunked (HTTP/1.1) as chunks arrive.
-        (None, Some(rx)) => {
-            http_body_util::Either::Right(http_body_util::Either::Right(body::ChannelBody::new(rx)))
-        }
+        (None, Some(rx)) => http_body_util::Either::Right(
+            body::StreamedBody::channel(body::ChannelBody::new(rx))
+                .count_into(metrics.bytes_sent.clone()),
+        ),
         (None, None) => {
             // PERF: Create Bytes directly from slice - avoids intermediate Vec allocation
             let body_slice = response.body_bytes();
@@ -1596,9 +1725,19 @@ fn build_hyper_response_with(
         }
     };
 
-    Ok(builder.body(body).unwrap_or_else(|_| {
-        HyperResponse::new(body::full(Bytes::from_static(b"Internal Server Error")))
+    Ok(builder.body(body).unwrap_or_else(|e| {
+        // An invalid header name/value (CR/LF, non-visible bytes) from a
+        // handler: answer 500, not hyper's default 200.
+        eprintln!("[cello] invalid response header: {e}");
+        internal_error_response()
     }))
+}
+
+/// A bare 500 response, used when a response could not be built.
+fn internal_error_response() -> HyperResponse<ResBody> {
+    let mut resp = HyperResponse::new(body::full(Bytes::from_static(b"Internal Server Error")));
+    *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+    resp
 }
 
 #[cfg(test)]

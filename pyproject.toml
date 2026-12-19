@@ -54,6 +54,8 @@ module-name = "cello._cello"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+# Several suites use bare `async def` tests (pytest-asyncio is a dev dependency).
+asyncio_mode = "auto"
 markers = [
     "integration: marks tests as integration tests (may require running server)",
 ]

@@ -377,8 +377,8 @@ fn create_sql(spec: &ModelSpec, deferred: &BTreeSet<usize>) -> Result<String, Mi
 struct Buckets {
     drop_fk: Vec<Op>,
     drop_unique: Vec<Op>,
-    create: Vec<Op>,
     alter: Vec<Op>,
+    create: Vec<Op>,
     add_column: Vec<Op>,
     add_unique: Vec<Op>,
     add_fk: Vec<Op>,
@@ -391,8 +391,10 @@ impl Buckets {
         [
             self.drop_fk,
             self.drop_unique,
-            self.create,
+            // Existing columns change type before new tables are created, so
+            // an inline `REFERENCES` in a new table sees the final key type.
             self.alter,
+            self.create,
             self.add_column,
             self.add_unique,
             self.add_fk,
@@ -539,12 +541,58 @@ pub fn plan(
     }
 
     // ── Existing tables ───────────────────────────────────────────────────────
+    // Columns whose type changes: a foreign key on such a column, or pointing
+    // at one, is dropped before the `ALTER ... TYPE` and re-added afterwards
+    // (Postgres refuses the change while the key pairs incompatible types).
+    let mut retyped: HashSet<(String, String)> = HashSet::new();
     for spec in by_table.values() {
         let Some(lt) = live.get(&spec.table) else {
             continue;
         };
         let canon = canonical.get(&spec.table);
-        diff_table(spec, lt, canon, &mut b, &mut warnings)?;
+        for f in &spec.fields {
+            if let (Some(lc), Some(want)) =
+                (lt.column(&f.column), canon.and_then(|c| c.get(&f.column)))
+            {
+                if !lc.generated && lc.data_type != want.data_type {
+                    retyped.insert((spec.table.clone(), f.column.clone()));
+                }
+            }
+        }
+    }
+    for spec in by_table.values() {
+        let Some(lt) = live.get(&spec.table) else {
+            continue;
+        };
+        let canon = canonical.get(&spec.table);
+        diff_table(spec, lt, canon, &retyped, &mut b, &mut warnings)?;
+    }
+    // Live tables outside the target set whose keys point at a retyped column
+    // are not changed by this plan: say so.
+    if !retyped.is_empty() {
+        let mut names: Vec<&String> = live.keys().collect();
+        names.sort();
+        for name in names {
+            if by_table.contains_key(name.as_str()) {
+                continue;
+            }
+            for c in &live[name].constraints {
+                if c.kind == ConKind::Foreign
+                    && c.ref_same_schema
+                    && c.ref_columns.len() == 1
+                    && retyped.contains(&(
+                        c.ref_table.clone().unwrap_or_default(),
+                        c.ref_columns[0].clone(),
+                    ))
+                {
+                    warnings.push(format!(
+                        "{name}: foreign key {:?} references a column whose type changes; it is \
+                         not managed by this migration and may make applying fail",
+                        c.name
+                    ));
+                }
+            }
+        }
     }
 
     // ── Tables no longer declared ─────────────────────────────────────────────
@@ -621,6 +669,7 @@ fn diff_table(
     spec: &ModelSpec,
     lt: &LiveTable,
     canon: Option<&CanonicalTable>,
+    retyped: &HashSet<(String, String)>,
     b: &mut Buckets,
     warnings: &mut Vec<String>,
 ) -> Result<(), MigrateError> {
@@ -847,15 +896,31 @@ fn diff_table(
             }
             None => false,
         };
-        let keep = live_fks.iter().position(|c| matches(c));
+        let mut keep = live_fks.iter().position(|c| matches(c));
+        // A kept key whose column (or referenced column) changes type is
+        // dropped and re-created around the `ALTER ... TYPE`.
+        let recreate = match (keep, want_fk) {
+            (Some(_), Some((t, pk, _))) => {
+                retyped.contains(&(table.to_string(), col.to_string()))
+                    || retyped.contains(&(t.to_string(), pk.to_string()))
+            }
+            _ => false,
+        };
+        if recreate {
+            keep = None;
+        }
         for (i, c) in live_fks.iter().enumerate() {
             if Some(i) != keep {
-                b.drop_fk.push(op(
+                let mut d = op(
                     OpKind::DropForeignKey,
                     table,
                     Some(col),
                     drop_constraint_sql(table, &c.name),
-                ));
+                );
+                if recreate && matches(c) {
+                    d = d.note("re-created after a key column type change");
+                }
+                b.drop_fk.push(d);
             }
         }
         if let (Some((t, pk, on)), None) = (want_fk, keep) {
@@ -1269,5 +1334,85 @@ mod tests {
             plan(&[&a, &b], &HashMap::new(), &HashMap::new(), &[]),
             Err(MigrateError::DuplicateTable { .. })
         ));
+    }
+
+    /// Review fix (H38): a key column changing type drops and re-adds the
+    /// foreign keys on it / pointing at it, and existing columns are altered
+    /// before new tables (whose inline REFERENCES need the final type).
+    #[test]
+    fn retyped_key_recreates_foreign_keys_and_alters_before_create() {
+        let mut author_pk = pk();
+        author_pk.pg_type = Some(PgType::parse("VARCHAR(20)"));
+        author_pk.auto = false;
+        let author = model("author", vec![author_pk]);
+        let mut book_fk = fk("author", "author");
+        book_fk.pg_type = Some(PgType::parse("VARCHAR(20)"));
+        let book = model("book", vec![pk(), book_fk]);
+        let mut note_fk = fk("author", "author");
+        note_fk.pg_type = Some(PgType::parse("VARCHAR(20)"));
+        let note = model("note", vec![pk(), note_fk]);
+        let fk_con = LiveConstraint {
+            name: "book_author_id_fkey".into(),
+            kind: ConKind::Foreign,
+            columns: vec!["author_id".into()],
+            ref_table: Some("author".into()),
+            ref_same_schema: true,
+            ref_columns: vec!["id".into()],
+            on_delete: Some(OnDelete::Cascade),
+            on_update_no_action: true,
+        };
+        let live = HashMap::from([
+            (
+                "author".to_string(),
+                LiveTable {
+                    name: "author".into(),
+                    columns: vec![live_col("id", "integer", true, None)],
+                    constraints: vec![pk_con("author")],
+                },
+            ),
+            (
+                "book".to_string(),
+                LiveTable {
+                    name: "book".into(),
+                    columns: vec![
+                        live_col("id", "integer", true, Some(SEQ)),
+                        live_col("author_id", "integer", false, None),
+                    ],
+                    constraints: vec![pk_con("book"), fk_con],
+                },
+            ),
+        ]);
+        let canonical = HashMap::from([
+            (
+                "author".to_string(),
+                canon(&author, &[("id", "character varying(20)", None)]),
+            ),
+            (
+                "book".to_string(),
+                canon(
+                    &book,
+                    &[
+                        ("id", "integer", Some(SEQ)),
+                        ("author_id", "character varying(20)", None),
+                    ],
+                ),
+            ),
+        ]);
+        let p = plan(&[&author, &book, &note], &canonical, &live, &[]).unwrap();
+        let kinds: Vec<_> = p.ops.iter().map(|o| (o.kind, o.table.as_str())).collect();
+        assert_eq!(
+            kinds,
+            [
+                (OpKind::DropForeignKey, "book"),
+                (OpKind::AlterType, "author"),
+                (OpKind::AlterType, "book"),
+                (OpKind::CreateTable, "note"),
+                (OpKind::AddForeignKey, "book"),
+            ]
+        );
+        assert_eq!(
+            p.ops[4].sql,
+            "ALTER TABLE \"book\" ADD FOREIGN KEY (\"author_id\") REFERENCES \"author\"(\"id\") ON DELETE CASCADE"
+        );
     }
 }

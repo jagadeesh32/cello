@@ -34,8 +34,18 @@ fn py_to_redis_bytes(obj: &PyAny) -> PyResult<Vec<u8>> {
     if let Ok(s) = obj.extract::<String>() {
         return Ok(s.into_bytes());
     }
-    if let Ok(i) = obj.extract::<i64>() {
-        return Ok(i.to_string().into_bytes());
+    if obj.is_instance_of::<pyo3::types::PyBool>() {
+        // Redis has no booleans; keep the historical `1` / `0`.
+        return Ok(if obj.is_true()? {
+            b"1".to_vec()
+        } else {
+            b"0".to_vec()
+        });
+    }
+    if obj.is_instance_of::<pyo3::types::PyInt>() {
+        // Every digit: an int beyond i64 used to go through f64 and lose
+        // precision (`2**64 + 1` was sent as `18446744073709552000`).
+        return Ok(obj.str()?.to_str()?.as_bytes().to_vec());
     }
     if let Ok(f) = obj.extract::<f64>() {
         return Ok(f.to_string().into_bytes());
@@ -75,6 +85,8 @@ pub struct PyRedis {
     manager: Arc<Mutex<Option<ConnectionManager>>>,
     #[pyo3(get)]
     url: String,
+    /// Bound on each connection attempt (`RedisConfig.connection_timeout_secs`).
+    connect_timeout: Option<std::time::Duration>,
 }
 
 impl PyRedis {
@@ -84,12 +96,22 @@ impl PyRedis {
     /// Both `redis://` (plaintext) and `rediss://` (TLS, via rustls with webpki
     /// roots) URLs are supported.
     pub fn connect(url: &str) -> PyResult<Self> {
+        Self::connect_with_timeout(url, None)
+    }
+
+    /// [`connect`](Self::connect) with a bound on each connection attempt,
+    /// so an unreachable server fails commands instead of hanging them.
+    pub fn connect_with_timeout(
+        url: &str,
+        connect_timeout: Option<std::time::Duration>,
+    ) -> PyResult<Self> {
         let client =
             redis::Client::open(url).map_err(|e| rt_err(format!("invalid Redis URL: {e}")))?;
         Ok(Self {
             client,
             manager: Arc::new(Mutex::new(None)),
             url: url.to_string(),
+            connect_timeout,
         })
     }
 }
@@ -107,13 +129,27 @@ impl PyRedis {
 async fn get_conn(
     client: redis::Client,
     manager: Arc<Mutex<Option<ConnectionManager>>>,
+    connect_timeout: Option<std::time::Duration>,
 ) -> PyResult<ConnectionManager> {
     let mut guard = manager.lock().await;
     if guard.is_none() {
-        let mgr = client
-            .get_connection_manager()
-            .await
-            .map_err(|e| rt_err(format!("Redis connection failed: {e}")))?;
+        let mgr = match connect_timeout {
+            // Same retry policy as `ConnectionManager::new` (base 2, factor
+            // 100 ms, 6 retries); no response timeout (blocking commands).
+            Some(t) => {
+                ConnectionManager::new_with_backoff_and_timeouts(
+                    client,
+                    2,
+                    100,
+                    6,
+                    std::time::Duration::MAX,
+                    t,
+                )
+                .await
+            }
+            None => client.get_connection_manager().await,
+        }
+        .map_err(|e| rt_err(format!("Redis connection failed: {e}")))?;
         *guard = Some(mgr);
     }
     Ok(guard.as_ref().unwrap().clone())
@@ -124,8 +160,9 @@ impl PyRedis {
     fn run<'py>(&self, py: Python<'py>, cmd: redis::Cmd) -> PyResult<&'py PyAny> {
         let client = self.client.clone();
         let manager = self.manager.clone();
+        let connect_timeout = self.connect_timeout;
         bridge::future_into_py_with(py, async move {
-            let mut conn = get_conn(client, manager).await?;
+            let mut conn = get_conn(client, manager, connect_timeout).await?;
             let value: redis::Value = cmd
                 .query_async(&mut conn)
                 .await
@@ -423,6 +460,58 @@ impl PyRedis {
     }
 
     fn __repr__(&self) -> String {
-        format!("<Redis url={}>", self.url)
+        format!("<Redis url={}>", redact_url(&self.url))
+    }
+}
+
+/// `url` with any password replaced by `***` (`redis://user:***@host`).
+fn redact_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    let userinfo = &authority[..at];
+    let user = match userinfo.find(':') {
+        Some(colon) => &userinfo[..colon],
+        // `redis://secret@host`: the lone userinfo is the password.
+        None => "",
+    };
+    format!("{}{}:***{}", &url[..scheme_end + 3], user, &rest[at..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_redact_url() {
+        assert_eq!(
+            redact_url("redis://localhost:6379/0"),
+            "redis://localhost:6379/0"
+        );
+        assert_eq!(
+            redact_url("rediss://user:p%40ss@host:6380/1"),
+            "rediss://user:***@host:6380/1"
+        );
+        assert_eq!(redact_url("redis://:secret@h/0"), "redis://:***@h/0");
+        assert_eq!(redact_url("redis://secret@h"), "redis://:***@h");
+    }
+
+    #[test]
+    fn test_big_int_args_keep_digits() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let big = py.eval("2**64 + 1", None, None).unwrap();
+            assert_eq!(py_to_redis_bytes(big).unwrap(), b"18446744073709551617");
+            let t = py.eval("True", None, None).unwrap();
+            assert_eq!(py_to_redis_bytes(t).unwrap(), b"1");
+            let f = py.eval("1.5", None, None).unwrap();
+            assert_eq!(py_to_redis_bytes(f).unwrap(), b"1.5");
+        });
     }
 }

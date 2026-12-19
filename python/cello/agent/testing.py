@@ -28,7 +28,7 @@ _ids = itertools.count(1)
 def tool_call(name: str, input: Optional[dict] = None, *, id: Optional[str] = None, text: str = "") -> dict:
     """A scripted assistant message that calls one tool."""
     content = [{"type": "text", "text": text}] if text else []
-    content.append({"type": "tool_call", "id": id or f"call_{next(_ids)}", "name": name, "input": input or {}})
+    content.append({"type": "tool_call", "id": id or f"call_{next(_ids)}", "name": name, "input": {} if input is None else input})
     return {"content": content, "stop_reason": "tool_use"}
 
 

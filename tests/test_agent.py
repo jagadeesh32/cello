@@ -182,7 +182,8 @@ async def test_unknown_tool_failing_tool_and_timeout():
     r = await Agent(provider=fake, tools=[boom, slow]).run("go")
     results = [b["content"] for b in fake.requests[1]["messages"][-1]["content"]]
     assert "Unknown tool 'nope'" in results[0]
-    assert "ValueError: kaput" in results[1]
+    # 1.5.0 review fix (H3): unexpected exceptions show only their class.
+    assert results[1] == "Tool failed (ValueError)." and "kaput" not in results[1]
     assert "timed out" in results[2]
     assert r.status == "completed"
 

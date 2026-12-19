@@ -106,6 +106,53 @@ impl OpenTelemetryConfig {
     }
 }
 
+/// Most distinct paths counted individually in `TelemetryMetrics::path_counts`.
+pub const MAX_TRACKED_PATHS: usize = 1000;
+/// Bucket for paths beyond `MAX_TRACKED_PATHS`.
+pub const OTHER_PATHS: &str = "__other__";
+
+/// Monotonic nanoseconds since a process-wide origin (request start times are
+/// kept in the JSON request context, which cannot hold an `Instant`).
+fn monotonic_nanos() -> u64 {
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(Instant::now).elapsed().as_nanos() as u64
+}
+
+/// Whether `s` is exactly `len` lowercase hex digits.
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Parse a W3C `traceparent` (`version-traceid-parentid-flags`). Returns
+/// `(trace_id, parent_id, sampled)` only for a well-formed value: 2/32/16/2
+/// lowercase hex, version not `ff`, ids not all zero. Anything else is
+/// ignored (never reflected into headers or logs).
+pub fn parse_traceparent(header: &str) -> Option<(String, String, bool)> {
+    let parts: Vec<&str> = header.trim().split('-').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+    let (version, trace_id, parent_id, flags) = (parts[0], parts[1], parts[2], parts[3]);
+    if !is_lower_hex(version, 2) || version == "ff" {
+        return None;
+    }
+    // Version 00 has exactly four fields; later versions may append more.
+    if version == "00" && parts.len() != 4 {
+        return None;
+    }
+    if !is_lower_hex(trace_id, 32) || trace_id.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    if !is_lower_hex(parent_id, 16) || parent_id.bytes().all(|b| b == b'0') {
+        return None;
+    }
+    if !is_lower_hex(flags, 2) {
+        return None;
+    }
+    let sampled = u8::from_str_radix(flags, 16).ok()? & 1 == 1;
+    Some((trace_id.to_string(), parent_id.to_string(), sampled))
+}
+
 /// Metrics collected by the telemetry middleware.
 #[derive(Default)]
 pub struct TelemetryMetrics {
@@ -140,10 +187,18 @@ impl TelemetryMetrics {
             *counts.entry(status).or_insert(0) += 1;
         }
 
-        // Update path counts
+        // Update path counts. Paths are client-chosen (`/users/1`, `/users/2`,
+        // ...): past `MAX_TRACKED_PATHS` distinct paths, new ones are counted
+        // under `OTHER_PATHS` so the map stays bounded.
         {
             let mut counts = self.path_counts.write();
-            *counts.entry(path.to_string()).or_insert(0) += 1;
+            if let Some(n) = counts.get_mut(path) {
+                *n += 1;
+            } else if counts.len() < MAX_TRACKED_PATHS {
+                counts.insert(path.to_string(), 1);
+            } else {
+                *counts.entry(OTHER_PATHS.to_string()).or_insert(0) += 1;
+            }
         }
     }
 
@@ -226,14 +281,11 @@ impl OpenTelemetryMiddleware {
         }
 
         // W3C traceparent header format: version-trace_id-parent_id-flags
-        if let Some(traceparent) = request.headers.get("traceparent") {
-            let parts: Vec<&str> = traceparent.split('-').collect();
-            if parts.len() == 4 {
-                return Some((parts[1].to_string(), parts[2].to_string()));
-            }
-        }
-
-        None
+        request
+            .headers
+            .get("traceparent")
+            .and_then(|tp| parse_traceparent(tp))
+            .map(|(trace_id, parent_id, _)| (trace_id, parent_id))
     }
 
     /// Generate a new trace ID.
@@ -280,7 +332,7 @@ impl AsyncMiddleware for OpenTelemetryMiddleware {
             );
             request.context.insert(
                 "trace_start_time".to_string(),
-                serde_json::Value::String(format!("{}", Instant::now().elapsed().as_nanos())),
+                serde_json::Value::from(monotonic_nanos()),
             );
 
             // Log span start
@@ -320,8 +372,13 @@ impl AsyncMiddleware for OpenTelemetryMiddleware {
                 .unwrap_or("")
                 .to_string();
 
-            // Calculate latency (simplified - in production would use proper timestamps)
-            let latency_ms = 1; // Placeholder - would calculate from start time
+            // Latency since `before_async` recorded the start.
+            let latency_ms = request
+                .context
+                .get("trace_start_time")
+                .and_then(|v| v.as_u64())
+                .map(|start| monotonic_nanos().saturating_sub(start) / 1_000_000)
+                .unwrap_or(0);
 
             // Record metrics
             self.metrics
@@ -399,16 +456,12 @@ impl TraceContext {
 
     /// Parse from W3C traceparent header.
     pub fn from_traceparent(header: &str) -> Option<Self> {
-        let parts: Vec<&str> = header.split('-').collect();
-        if parts.len() != 4 || parts[0] != "00" {
-            return None;
-        }
-
+        let (trace_id, span_id, sampled) = parse_traceparent(header)?;
         Some(Self {
-            trace_id: parts[1].to_string(),
-            span_id: parts[2].to_string(),
+            trace_id,
+            span_id,
             parent_span_id: None,
-            sampled: parts[3] == "01",
+            sampled,
         })
     }
 }
@@ -468,6 +521,51 @@ mod tests {
         let parsed = TraceContext::from_traceparent(&header).unwrap();
         assert_eq!(parsed.trace_id, ctx.trace_id);
         assert_eq!(parsed.span_id, ctx.span_id);
+    }
+
+    #[test]
+    fn traceparent_is_validated() {
+        let good = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        assert!(parse_traceparent(good).is_some());
+        for bad in [
+            "00-0AF7651916CD43DD8448EB211C80319C-b7ad6b7169203331-01",
+            "00-00000000000000000000000000000000-b7ad6b7169203331-01",
+            "00-0af7651916cd43dd8448eb211c80319c-0000000000000000-01",
+            "ff-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01",
+            "00-<script>-b7ad6b7169203331-01",
+            "00-0af7651916cd43dd8448eb211c80319c\nX-Evil: 1-b7ad6b7169203331-01",
+            "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01-extra",
+        ] {
+            assert!(parse_traceparent(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn latency_is_measured_and_paths_bounded() {
+        let mw = OpenTelemetryMiddleware::new(OpenTelemetryConfig::default());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut req = Request::new("GET", "/slow");
+            req.headers
+                .insert("traceparent".into(), "00-bad-bad-01".into());
+            mw.before_async(&mut req).await.unwrap();
+            assert_ne!(req.context["trace_id"], "bad");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let mut resp = Response::new(200);
+            mw.after_async(&req, &mut resp).await.unwrap();
+        });
+        assert!(mw.metrics.latency_sum_ms.load(Ordering::Relaxed) >= 20);
+
+        let metrics = TelemetryMetrics::new();
+        for i in 0..(MAX_TRACKED_PATHS + 50) {
+            metrics.record_request(200, 1, &format!("/u/{i}"));
+        }
+        let counts = metrics.path_counts.read();
+        assert_eq!(counts.len(), MAX_TRACKED_PATHS + 1);
+        assert_eq!(counts[OTHER_PATHS], 50);
     }
 
     #[test]

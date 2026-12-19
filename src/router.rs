@@ -37,7 +37,7 @@ impl Router {
 
     /// Convert Python-style path params {param} to matchit-style :param
     #[inline]
-    fn convert_path_params(path: &str) -> String {
+    pub(crate) fn convert_path_params(path: &str) -> String {
         let mut result = String::with_capacity(path.len());
 
         for c in path.chars() {
@@ -105,6 +105,13 @@ impl Router {
             }
             Err(_) => None,
         }
+    }
+
+    /// Whether any method has a route matching `path` (used to let a CORS
+    /// preflight `OPTIONS` reach the middleware for a path registered only
+    /// for GET/POST/...).
+    pub fn has_path(&self, path: &str) -> bool {
+        self.routes.read().values().any(|r| r.at(path).is_ok())
     }
 }
 

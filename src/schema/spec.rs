@@ -145,6 +145,10 @@ impl Literal {
             // Verbatim only when the text is a plain numeric token (what int/float
             // `str()` produces, including inf/nan). A subclass with a custom
             // `__str__` is quoted instead, so it can never splice SQL.
+            // Postgres spells the special floats as quoted strings.
+            Literal::Float(t) if t == "inf" => "'Infinity'".to_string(),
+            Literal::Float(t) if t == "-inf" => "'-Infinity'".to_string(),
+            Literal::Float(t) if t == "nan" => "'NaN'".to_string(),
             Literal::Int(t) | Literal::Float(t) if is_numeric_token(t) => t.clone(),
             Literal::Int(t) | Literal::Float(t) | Literal::Text(t) => quote_literal(t),
             Literal::Other(text) => quote_literal(text),
@@ -152,11 +156,59 @@ impl Literal {
     }
 }
 
+/// `[+-]digits[.digits][(e|E)[+-]digits]` (or `[+-].digits`): what Python's
+/// `str()` of an int or finite float produces. Anything else (`1--`, `--`)
+/// is quoted, so it can never splice SQL into the DDL.
 fn is_numeric_token(t: &str) -> bool {
-    matches!(t, "inf" | "-inf" | "nan")
-        || (!t.is_empty()
-            && t.bytes()
-                .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b'.' | b'e' | b'E')))
+    let b = t.as_bytes();
+    let mut i = 0;
+    let digits = |i: &mut usize| {
+        let start = *i;
+        while *i < b.len() && b[*i].is_ascii_digit() {
+            *i += 1;
+        }
+        *i - start
+    };
+    if i < b.len() && matches!(b[i], b'+' | b'-') {
+        i += 1;
+    }
+    let int_digits = digits(&mut i);
+    let mut frac_digits = 0;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        frac_digits = digits(&mut i);
+    }
+    if int_digits + frac_digits == 0 {
+        return false;
+    }
+    if i < b.len() && matches!(b[i], b'e' | b'E') {
+        i += 1;
+        if i < b.len() && matches!(b[i], b'+' | b'-') {
+            i += 1;
+        }
+        if digits(&mut i) == 0 {
+            return false;
+        }
+    }
+    i == b.len()
+}
+
+#[cfg(test)]
+mod literal_tests {
+    use super::*;
+
+    #[test]
+    fn numeric_tokens_are_strict() {
+        for ok in ["0", "-12", "+3", "1.5", "1e10", "1.5E-3", ".5", "5."] {
+            assert!(is_numeric_token(ok), "{ok}");
+        }
+        for bad in ["", "-", "1--", "--", "1e", "1.2.3", "e5", "1 ", "nan"] {
+            assert!(!is_numeric_token(bad), "{bad}");
+        }
+        assert_eq!(Literal::Float("inf".into()).to_sql(), "'Infinity'");
+        assert_eq!(Literal::Float("nan".into()).to_sql(), "'NaN'");
+        assert_eq!(Literal::Int("1--".into()).to_sql(), "'1--'");
+    }
 }
 
 /// A field's default.

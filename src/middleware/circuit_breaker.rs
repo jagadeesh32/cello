@@ -53,6 +53,10 @@ pub struct CircuitBreakerConfig {
     pub half_open_target: u32,
     /// Define what HTTP codes constitute a failure (e.g., 500, 503)
     pub failure_codes: Vec<u16>,
+    /// Most keys (method + path) tracked at once. Keys come from request
+    /// paths (`/users/123`, `/users/124`, ...), so the map must be bounded;
+    /// only keys with a recent failure are kept.
+    pub max_tracked: usize,
 }
 
 impl Default for CircuitBreakerConfig {
@@ -62,9 +66,13 @@ impl Default for CircuitBreakerConfig {
             reset_timeout: Duration::from_secs(30),
             half_open_target: 3,
             failure_codes: vec![500, 502, 503, 504],
+            max_tracked: DEFAULT_MAX_TRACKED,
         }
     }
 }
+
+/// Default cap on tracked circuit keys.
+pub const DEFAULT_MAX_TRACKED: usize = 10_000;
 
 // ============================================================================
 // Middleware
@@ -146,12 +154,30 @@ impl Middleware for CircuitBreakerMiddleware {
         let key = self.get_key(request);
         let is_failure = self.config.failure_codes.contains(&response.status);
 
-        // We insert on first access here
+        // A success on a key with no state changes nothing: only failures
+        // create entries, so healthy traffic over many distinct paths does
+        // not grow the map.
+        if !is_failure && !self.states.contains_key(&key) {
+            return Ok(MiddlewareAction::Continue);
+        }
+        if is_failure
+            && !self.states.contains_key(&key)
+            && self.states.len() >= self.config.max_tracked
+        {
+            // Drop closed circuits first; if every tracked key is open or
+            // half-open, stop tracking new keys (fail open) rather than grow.
+            self.states.retain(|_, s| s.read().state != State::Closed);
+            if self.states.len() >= self.config.max_tracked {
+                return Ok(MiddlewareAction::Continue);
+            }
+        }
+
         let state_entry = self
             .states
-            .entry(key)
+            .entry(key.clone())
             .or_insert_with(|| RwLock::new(CircuitBreakerState::default()));
         let mut state = state_entry.write();
+        let mut forget = false;
 
         match state.state {
             State::Closed => {
@@ -174,6 +200,7 @@ impl Middleware for CircuitBreakerMiddleware {
                     // Config says "Number of failures". Usually implies consecutive or within window.
                     // For simplicity: Consecutive failures logic.
                     state.failure_count = 0;
+                    forget = true;
                 }
             }
             State::Open => {
@@ -200,11 +227,66 @@ impl Middleware for CircuitBreakerMiddleware {
                 }
             }
         }
+        drop(state);
+        drop(state_entry);
+        if forget {
+            // A closed circuit with no failures is the default: keep no entry.
+            self.states.remove_if(&key, |_, s| {
+                let s = s.read();
+                s.state == State::Closed && s.failure_count == 0
+            });
+        }
 
         Ok(MiddlewareAction::Continue)
     }
 
     fn name(&self) -> &str {
         "circuit_breaker"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracked_keys_are_bounded() {
+        let mw = CircuitBreakerMiddleware::new(CircuitBreakerConfig {
+            max_tracked: 8,
+            failure_threshold: 100,
+            ..CircuitBreakerConfig::default()
+        });
+        // Successes on unseen paths create nothing.
+        for i in 0..100 {
+            let req = Request::new("GET", &format!("/ok/{i}"));
+            mw.after(&req, &mut Response::new(200)).unwrap();
+        }
+        assert_eq!(mw.states.len(), 0);
+        // Failures on many paths stay under the cap.
+        for i in 0..100 {
+            let req = Request::new("GET", &format!("/bad/{i}"));
+            mw.after(&req, &mut Response::new(500)).unwrap();
+        }
+        assert!(mw.states.len() <= 8, "{}", mw.states.len());
+        // A success after a failure forgets the key again.
+        let req = Request::new("GET", "/bad/99");
+        mw.after(&req, &mut Response::new(200)).unwrap();
+        assert!(!mw.states.contains_key("GET /bad/99"));
+    }
+
+    #[test]
+    fn opens_after_threshold() {
+        let mw = CircuitBreakerMiddleware::new(CircuitBreakerConfig {
+            failure_threshold: 2,
+            ..CircuitBreakerConfig::default()
+        });
+        let mut req = Request::new("GET", "/x");
+        for _ in 0..2 {
+            mw.after(&req, &mut Response::new(503)).unwrap();
+        }
+        assert!(matches!(
+            mw.before(&mut req).unwrap(),
+            MiddlewareAction::Stop(_)
+        ));
     }
 }

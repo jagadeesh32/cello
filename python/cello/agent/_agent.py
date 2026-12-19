@@ -3,17 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import logging
 import time
 import typing
 import uuid
+import weakref
 from typing import Any, AsyncIterator, Iterable, Optional, Sequence
 
 from ._memory import InMemoryStore, MemoryStore, trim_history
 from ._provider import resolve_provider
-from ._tools import Tool, ToolContext, _schema, run_tool, tool as make_tool
+from ._tools import Tool, ToolContext, _schema, check_call, run_tool, tool as make_tool
 
 __all__ = ["Agent", "AgentResult", "Budget", "BudgetExceeded"]
 
@@ -31,33 +33,70 @@ except Exception:  # pragma: no cover - depends on the environment
 
 
 class _NoSpan:
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
     def set_attribute(self, *a):
         pass
 
+    def record_exception(self, *a, **k):
+        pass
 
-def _span(name: str, **attrs: Any):
-    if _tracer is None:
-        return _NoSpan()
-    span = _tracer.start_as_current_span(name)
-    ctx = span.__enter__()
+    def end(self, *a):
+        pass
+
+
+def _set(span: Any, key: str, value: Any) -> None:
+    """Set a span attribute; telemetry must never break a run."""
+    try:
+        span.set_attribute(key, value)
+    except Exception:
+        log.debug("could not set span attribute %s", key, exc_info=True)
+
+
+@contextlib.contextmanager
+def _span(name: str, *, parent: Any = None, current: bool = False, **attrs: Any):
+    """An OpenTelemetry span (a no-op without OpenTelemetry).
+
+    Spans that stay open across a ``yield`` of the event generator are not
+    made *current*: attaching them to the context and detaching later from
+    another context (the consumer's, or a finalizer's) corrupts it. Their
+    children name them as ``parent``. ``current=True`` is for spans with no
+    ``yield`` inside (tool calls), so spans the tool itself starts nest.
+    """
+    span = cm = None
+    if _tracer is not None:
+        try:
+            context = None
+            if parent is not None and not isinstance(parent, _NoSpan):
+                context = _otel_trace.set_span_in_context(parent)
+            if current:
+                cm = _tracer.start_as_current_span(name, context=context)
+                span = cm.__enter__()
+            else:
+                span = _tracer.start_span(name, context=context)
+        except Exception:
+            log.debug("could not start span %s", name, exc_info=True)
+            span = cm = None
+    if span is None:
+        yield _NoSpan()
+        return
     for k, v in attrs.items():
         if v is not None:
-            ctx.set_attribute(k, v)
-
-    class _Wrap:
-        def __enter__(self):
-            return ctx
-
-        def __exit__(self, *exc):
-            return span.__exit__(*exc)
-
-    return _Wrap()
+            _set(span, k, v)
+    exc: Optional[BaseException] = None
+    try:
+        yield span
+    except BaseException as e:
+        exc = e
+        raise
+    finally:
+        try:
+            if cm is not None:
+                cm.__exit__(type(exc) if exc else None, exc, exc.__traceback__ if exc else None)
+            else:
+                if exc is not None and not isinstance(exc, GeneratorExit):
+                    span.record_exception(exc)
+                span.end()
+        except Exception:
+            log.debug("could not end span %s", name, exc_info=True)
 
 
 class BudgetExceeded(RuntimeError):
@@ -141,6 +180,11 @@ class Agent:
             (oldest turns are dropped first).
         max_history_messages: Messages kept in memory per thread.
         tool_timeout: Seconds a tool may run (per call) before it fails.
+        expose_tool_errors: When a tool raises an unexpected exception the
+            model is told only its class name (``Tool failed (KeyError).``);
+            details are logged. ``True`` also sends the message, which can
+            leak internals (SQL, paths, row values) to the model and to
+            ``stream()`` clients.
         max_tool_result_chars: Longer tool results are cut before the model sees them.
         extra: Provider-specific request fields, passed through unchanged.
     """
@@ -163,6 +207,7 @@ class Agent:
         max_history_messages: int = 200,
         tool_timeout: Optional[float] = 60.0,
         max_tool_result_chars: int = 20_000,
+        expose_tool_errors: bool = False,
         name: str = "agent",
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
@@ -186,11 +231,14 @@ class Agent:
         self.max_history_messages = max_history_messages
         self.tool_timeout = tool_timeout
         self.max_tool_result_chars = max_tool_result_chars
+        self.expose_tool_errors = expose_tool_errors
         self.name = name
         self.extra = extra
         self.mcp_servers = list(mcp_servers)
         self._mcp_loaded = not self.mcp_servers
         self._mcp_lock: Optional[asyncio.Lock] = None
+        # One run at a time per thread in this process (see events()).
+        self._thread_locks: "weakref.WeakValueDictionary[str, asyncio.Lock]" = weakref.WeakValueDictionary()
         self.tools: dict = {}
         for t in tools:
             self.add_tool(t)
@@ -244,9 +292,20 @@ class Agent:
         async with self._mcp_lock:
             if self._mcp_loaded:
                 return
+            # Collect every server's tools before adding any: if one server
+            # fails, nothing is half-added and the next run can retry
+            # (adding the first server's tools again used to fail as
+            # duplicates forever).
+            collected = []
             for server in self.mcp_servers:
-                for t in await server.tools():
-                    self.add_tool(t)
+                collected.extend(await server.tools())
+            names = set(self.tools)
+            for t in collected:
+                if t.name in names or t.name == FINAL_ANSWER and self.output is not None:
+                    raise ValueError(f"duplicate tool name {t.name!r}")
+                names.add(t.name)
+            for t in collected:
+                self.tools[t.name] = t
             self._mcp_loaded = True
 
     def _tool_specs(self) -> list:
@@ -325,8 +384,26 @@ class Agent:
         ``{"type": "confirmation_required", "calls"}``,
         ``{"type": "turn_end", "turn", "usage"}`` and finally
         ``{"type": "done", "result": AgentResult}``.
+
+        Runs on the same thread id wait for each other (within this process;
+        with a shared store, runs in other workers are not serialized).
         """
         thread_id, session = self.resolve_thread(thread_id, session, request)
+        lock = self._thread_locks.get(thread_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._thread_locks[thread_id] = lock
+        async with lock:
+            inner = self._events(prompt, thread_id=thread_id, request=request, session=session,
+                                 context=context, approve=approve, deny=deny)
+            try:
+                async for ev in inner:
+                    yield ev
+            finally:
+                await inner.aclose()
+
+    async def _events(self, prompt: Any, *, thread_id: str, request: Any, session: Any,
+                      context: Optional[dict], approve: Sequence[str], deny: Sequence[str]) -> AsyncIterator[dict]:
         await self._ensure_mcp()
         self.stats["runs"] += 1
         started = time.monotonic()
@@ -338,15 +415,18 @@ class Agent:
         result = AgentResult(text="", status="completed", thread_id=thread_id)
         new_from = len(messages)
 
-        with _span("cello.agent.run", **{"cello.agent.name": self.name, "gen_ai.request.model": self.model}):
+        with _span("cello.agent.run", **{"cello.agent.name": self.name, "gen_ai.request.model": self.model}) as run_span:
             # 1. Settle tool calls that were waiting for confirmation.
             if pending:
                 approve, deny = set(approve), set(deny)
+                both = approve & deny
+                if both:
+                    raise ValueError(f"tool calls {sorted(both)} are in both approve and deny")
                 undecided = [p["id"] for p in pending if p["id"] not in approve and p["id"] not in deny]
                 if undecided and prompt is None:
                     raise ValueError(f"tool calls {undecided} are waiting: pass approve=[...] or deny=[...]")
                 to_run = [p for p in pending if p["id"] in approve]
-                ran = await self._run_calls(to_run, ctx, result) if to_run else []
+                ran = await self._run_calls(to_run, ctx, result, started, run_span) if to_run else []
                 by_id = {r["tool_call_id"]: r for r in done_results + ran}
                 for p in pending:
                     if p["id"] not in by_id:
@@ -357,9 +437,16 @@ class Agent:
                 blocks = [by_id[i] for i in order if i in by_id]
                 for r in ran:
                     yield {"type": "tool_result", "id": r["tool_call_id"], "name": r.get("_name"), "is_error": r["is_error"], "content": r["content"]}
-                if prompt is not None:
-                    blocks.append({"type": "text", "text": prompt} if isinstance(prompt, str) else prompt)
+                if isinstance(prompt, str):
+                    blocks.append({"type": "text", "text": prompt})
+                elif isinstance(prompt, list):
+                    blocks.extend(prompt)
+                elif prompt is not None:
+                    blocks.append(prompt)
                 messages.append({"role": "user", "content": [{k: v for k, v in b.items() if not k.startswith("_")} for b in blocks]})
+                # Persist the settled calls now: the approved tools have run, and
+                # if the model call below fails a retry must not run them again.
+                await self.memory.save(thread_id, {"messages": trim_history(messages, max_messages=self.max_history_messages), "pending": []})
             elif prompt is not None:
                 messages.append({"role": "user", "content": prompt})
             elif not messages or messages[-1].get("role") != "user":
@@ -371,7 +458,7 @@ class Agent:
                 if turn >= self.budget.max_turns:
                     result.status = "max_turns"
                     break
-                if self.budget.max_seconds is not None and time.monotonic() - started > self.budget.max_seconds:
+                if self._time_left(started) is not None and self._time_left(started) <= 0:
                     result.status = "budget_exceeded"
                     break
                 used = result.usage["input_tokens"] + result.usage["output_tokens"]
@@ -392,10 +479,26 @@ class Agent:
                 if self.extra:
                     request_body["extra"] = self.extra
                 message = None
+                timed_out = False
                 self.stats["model_calls"] += 1
-                with _span("cello.agent.model_call", **{"gen_ai.system": getattr(self.provider, "kind", "custom"), "gen_ai.request.model": self.model}) as span:
+                with _span("cello.agent.model_call", parent=run_span, **{"gen_ai.system": getattr(self.provider, "kind", "custom"), "gen_ai.request.model": self.model}) as span:
+                    upstream = self.provider.stream(request_body)
                     try:
-                        async for ev in self.provider.stream(request_body):
+                        it = upstream.__aiter__()
+                        while True:
+                            left = self._time_left(started)
+                            try:
+                                # max_seconds holds during the call too, not
+                                # only between turns.
+                                if left is None:
+                                    ev = await it.__anext__()
+                                else:
+                                    ev = await asyncio.wait_for(it.__anext__(), max(left, 0.001))
+                            except StopAsyncIteration:
+                                break
+                            except asyncio.TimeoutError:
+                                timed_out = True
+                                break
                             if ev["type"] == "text_delta":
                                 yield {"type": "text", "text": ev["text"]}
                             elif ev["type"] == "message_end":
@@ -403,13 +506,26 @@ class Agent:
                     except Exception:
                         self.stats["errors"] += 1
                         raise
+                    finally:
+                        # Close the provider stream even when our consumer
+                        # stops early (the HTTP request is dropped now, not
+                        # whenever the generator is collected).
+                        aclose = getattr(upstream, "aclose", None)
+                        if aclose is not None:
+                            try:
+                                await aclose()
+                            except Exception:
+                                log.debug("closing the provider stream failed", exc_info=True)
+                    if timed_out:
+                        result.status = "budget_exceeded"
+                        break
                     if message is None:
                         self.stats["errors"] += 1
                         raise RuntimeError("provider stream ended without a message")
                     usage = message.get("usage") or {}
-                    span.set_attribute("gen_ai.usage.input_tokens", int(usage.get("input_tokens", 0)))
-                    span.set_attribute("gen_ai.usage.output_tokens", int(usage.get("output_tokens", 0)))
-                    span.set_attribute("gen_ai.response.finish_reasons", [str(message.get("stop_reason"))])
+                    _set(span, "gen_ai.usage.input_tokens", int(usage.get("input_tokens", 0) or 0))
+                    _set(span, "gen_ai.usage.output_tokens", int(usage.get("output_tokens", 0) or 0))
+                    _set(span, "gen_ai.response.finish_reasons", [str(message.get("stop_reason"))])
                 for k in ("input_tokens", "output_tokens"):
                     n = int(usage.get(k, 0) or 0)
                     result.usage[k] += n
@@ -454,19 +570,43 @@ class Agent:
                     yield {"type": "tool_call", "id": c["id"], "name": c["name"], "input": c.get("input")}
 
                 if self.budget.max_tool_calls is not None and self.stats_for(result) + len(calls) > self.budget.max_tool_calls:
-                    messages.append({"role": "user", "content": [{"type": "tool_result", "tool_call_id": c["id"], "content": "Not run: tool call budget exhausted.", "is_error": True} for c in calls]})
+                    skipped = [{"type": "tool_result", "tool_call_id": c["id"], "content": "Not run: tool call budget exhausted.", "is_error": True} for c in calls]
+                    messages.append({"role": "user", "content": skipped})
+                    # Every tool_call event gets its tool_result event.
+                    for c, b in zip(calls, skipped):
+                        yield {"type": "tool_result", "id": c["id"], "name": c["name"], "is_error": True, "content": b["content"]}
                     result.status = "budget_exceeded"
                     break
 
-                needs_ok = [c for c in calls if (t := self.tools.get(c["name"])) is not None and t.requires_confirmation]
-                run_now = [c for c in calls if c not in needs_ok]
-                ran = await self._run_calls(run_now, ctx, result)
+                # Calls that need confirmation are checked first (arguments,
+                # guards): a call that would be refused anyway fails now
+                # instead of asking the user to approve it.
+                outcome: list = [None] * len(calls)
+                needs_ok, run_idx = [], []
+                for i, c in enumerate(calls):
+                    t = self.tools.get(c["name"])
+                    if t is not None and t.requires_confirmation:
+                        problem = await check_call(t, c.get("input"), ctx, input_error=c.get("input_error"))
+                        if problem:
+                            outcome[i] = self._failed(c, result, problem)
+                        else:
+                            needs_ok.append(c)
+                    else:
+                        run_idx.append(i)
+                ran_now = await self._run_calls([calls[i] for i in run_idx], ctx, result, started, run_span)
+                for i, r in zip(run_idx, ran_now):
+                    outcome[i] = r
+                ran = [r for r in outcome if r is not None]
                 for r in ran:
                     yield {"type": "tool_result", "id": r["tool_call_id"], "name": r.get("_name"), "is_error": r["is_error"], "content": r["content"]}
 
                 if needs_ok:
                     result.status = "needs_confirmation"
-                    result.pending = [{"id": c["id"], "name": c["name"], "input": c.get("input")} for c in needs_ok]
+                    result.pending = [
+                        {"id": c["id"], "name": c["name"], "input": c.get("input"),
+                         **({"input_error": c["input_error"]} if c.get("input_error") else {})}
+                        for c in needs_ok
+                    ]
                     yield {"type": "confirmation_required", "calls": result.pending}
                     await self.memory.save(thread_id, {
                         "messages": trim_history(messages, max_messages=self.max_history_messages),
@@ -493,11 +633,27 @@ class Agent:
         note = f"When you have the final answer, call the {FINAL_ANSWER} tool with it."
         return f"{self.system}\n\n{note}" if self.system else note
 
-    async def _run_calls(self, calls: list, ctx: ToolContext, result: AgentResult) -> list:
-        """Run tool calls concurrently; return tool_result blocks in call order."""
-        return list(await asyncio.gather(*(self._run_one(c, ctx, result) for c in calls)))
+    def _time_left(self, started: float) -> Optional[float]:
+        if self.budget.max_seconds is None:
+            return None
+        return self.budget.max_seconds - (time.monotonic() - started)
 
-    async def _run_one(self, call: dict, ctx: ToolContext, result: AgentResult) -> dict:
+    def _failed(self, call: dict, result: AgentResult, msg: str) -> dict:
+        """Record a tool call that failed before running."""
+        name = call.get("name")
+        result.tool_calls.append({"id": call.get("id"), "name": name, "input": call.get("input"),
+                                  "is_error": True, "error": msg})
+        self.stats["tool_calls"] += 1
+        self.stats["tool_errors"] += 1
+        return {"type": "tool_result", "tool_call_id": call.get("id"), "content": msg, "is_error": True, "_name": name}
+
+    async def _run_calls(self, calls: list, ctx: ToolContext, result: AgentResult,
+                         started: Optional[float] = None, parent: Any = None) -> list:
+        """Run tool calls concurrently; return tool_result blocks in call order."""
+        return list(await asyncio.gather(*(self._run_one(c, ctx, result, started, parent) for c in calls)))
+
+    async def _run_one(self, call: dict, ctx: ToolContext, result: AgentResult,
+                       started: Optional[float] = None, parent: Any = None) -> dict:
         name = call.get("name")
         record = {"id": call.get("id"), "name": name, "input": call.get("input"), "is_error": False}
         result.tool_calls.append(record)
@@ -512,10 +668,12 @@ class Agent:
         t = self.tools.get(name)
         if t is None:
             return error(f"Unknown tool {name!r}. Available: {', '.join(sorted(self.tools)) or 'none'}.")
-        with _span("cello.agent.tool_call", **{"gen_ai.tool.name": name}):
+        with _span("cello.agent.tool_call", parent=parent, current=True, **{"gen_ai.tool.name": name}):
             text, is_error = await run_tool(t, call.get("input"), ctx, timeout=self.tool_timeout,
                                             max_chars=self.max_tool_result_chars,
-                                            input_error=call.get("input_error"))
+                                            input_error=call.get("input_error"),
+                                            error_detail="full" if self.expose_tool_errors else "type",
+                                            max_time=self._time_left(started) if started is not None else None)
         if is_error:
             return error(text)
         record["result"] = text
@@ -531,6 +689,13 @@ class Agent:
         deltas), ``tool_call``, ``tool_result``, ``confirmation_required``,
         ``done`` (the result as JSON) and ``error``. Provider error details
         are logged, not sent to the client.
+
+        The response headers (and a new session's cookie) go out before the
+        run. Changes a tool makes to ``ctx.session`` during the stream are
+        written straight to the session store, so they persist for an
+        existing session; a session that did not exist yet when the stream
+        started has no cookie, so create it (write to it) before calling
+        ``stream()``.
         """
         from cello import Response
 
@@ -559,8 +724,12 @@ class Agent:
                 log.error("agent %s stream failed: %s: %s", self.name, type(e).__name__, e)
                 await writer.send('event: error\ndata: {"message": "The agent failed. Please try again."}\n\n')
             finally:
-                await events.aclose()
-                writer.close()
+                try:
+                    await events.aclose()
+                except Exception:
+                    log.warning("agent %s: closing the run failed", self.name, exc_info=True)
+                finally:
+                    writer.close()
 
         task = loop.create_task(pump())
         _background.add(task)

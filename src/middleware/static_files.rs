@@ -12,7 +12,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::{accepts_encoding, path_matches_skip, Middleware, MiddlewareAction, MiddlewareResult};
+use super::{
+    accepts_encoding, if_none_match_matches, not_modified_since, path_matches_skip, Middleware,
+    MiddlewareAction, MiddlewareResult,
+};
 use crate::request::Request;
 use crate::response::Response;
 
@@ -75,8 +78,11 @@ fn parse_duration_str(s: &str) -> Duration {
         return Duration::from_secs(0);
     }
 
-    let (num_str, unit) = s.split_at(s.len() - 1);
-    let num: u64 = num_str.parse().unwrap_or(0);
+    // Split off the last *character* (a byte index could fall inside a
+    // multi-byte UTF-8 sequence and panic).
+    let (idx, _) = s.char_indices().last().unwrap_or((0, ' '));
+    let (num_str, unit) = s.split_at(idx);
+    let num: u64 = num_str.trim().parse().unwrap_or(0);
 
     match unit {
         "y" => Duration::from_secs(num.saturating_mul(365 * 24 * 60 * 60)),
@@ -296,24 +302,22 @@ impl StaticFilesMiddleware {
             .unwrap_or("")
             .trim_start_matches('/');
 
-        // Block null bytes (can truncate paths on some OSes)
-        if relative.contains('\0') {
-            return None;
-        }
-
         // URL-decode the path to catch encoded traversal attempts (%2e%2e, %2f, etc.)
         let decoded = urlencoding::decode(relative).ok()?;
         let decoded = decoded.as_ref();
 
+        // Block null bytes, raw or encoded as %00 (can truncate paths on some
+        // OSes).
+        if decoded.contains('\0') {
+            return None;
+        }
+
         // Hidden segments (on the decoded path): `a/.env` and `.git/config`
         // are refused, `app.js` is not.
-        let hidden = decoded.split('/').any(|segment| {
-            self.config
-                .hidden_patterns
-                .iter()
-                .any(|p| !p.is_empty() && segment.starts_with(p.as_str()))
-        });
-        if hidden {
+        if decoded
+            .split('/')
+            .any(|segment| self.is_hidden_name(segment))
+        {
             return None;
         }
 
@@ -337,19 +341,25 @@ impl StaticFilesMiddleware {
         // Canonicalize to prevent traversal via symlinks or other tricks.
         // The security invariant is: canonical(requested) must be within canonical(root).
         let canonical = path.canonicalize().ok()?;
-        if !self.within_root(&canonical) {
+        if !self.allowed(&canonical) {
             return None;
         }
 
         Some(canonical)
     }
 
-    /// Whether an already-canonical path lies inside the canonical root,
-    /// compared component by component.
-    fn within_root(&self, canonical: &Path) -> bool {
-        let Ok(root_canonical) = self.config.root_dir.canonicalize() else {
-            return false;
-        };
+    /// Whether a file/directory name matches a hidden pattern.
+    fn is_hidden_name(&self, name: &str) -> bool {
+        self.config
+            .hidden_patterns
+            .iter()
+            .any(|p| !p.is_empty() && name.starts_with(p.as_str()))
+    }
+
+    /// The part of an already-canonical path below the canonical root, if it
+    /// lies inside it (compared component by component).
+    fn root_relative(&self, canonical: &Path) -> Option<PathBuf> {
+        let root_canonical = self.config.root_dir.canonicalize().ok()?;
         // On Windows, canonicalize() may return verbatim paths (\\?\C:\...) for
         // one path but not the other; strip that prefix, then compare as paths
         // (component-wise) so `C:\site\static-evil` is not inside `C:\site\static`.
@@ -359,11 +369,30 @@ impl StaticFilesMiddleware {
                 let s = p.to_string_lossy();
                 PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
             };
-            strip(canonical).starts_with(strip(&root_canonical))
+            strip(canonical)
+                .strip_prefix(strip(&root_canonical))
+                .ok()
+                .map(Path::to_path_buf)
         }
         #[cfg(not(windows))]
         {
-            canonical.starts_with(&root_canonical)
+            canonical
+                .strip_prefix(&root_canonical)
+                .ok()
+                .map(Path::to_path_buf)
+        }
+    }
+
+    /// Whether an already-canonical path may be served: inside the root, and
+    /// no component below the root is hidden. Checked *after* symlinks are
+    /// resolved, so `/static/config` -> `.env` (an in-root symlink to a
+    /// hidden file) is refused too.
+    fn allowed(&self, canonical: &Path) -> bool {
+        match self.root_relative(canonical) {
+            Some(rel) => !rel
+                .components()
+                .any(|c| self.is_hidden_name(&c.as_os_str().to_string_lossy())),
+            None => false,
         }
     }
 
@@ -377,8 +406,9 @@ impl StaticFilesMiddleware {
         &self.config.cache_control
     }
 
-    /// Generate ETag from file metadata.
-    fn generate_etag(&self, metadata: &fs::Metadata) -> String {
+    /// Generate an ETag from the metadata of the file actually served. Each
+    /// representation (identity, gzip, brotli) gets its own strong tag.
+    fn generate_etag(&self, metadata: &fs::Metadata, encoding: Option<&str>) -> String {
         let modified = metadata
             .modified()
             .ok()
@@ -386,7 +416,10 @@ impl StaticFilesMiddleware {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let size = metadata.len();
-        format!("\"{modified:x}-{size:x}\"")
+        match encoding {
+            Some(enc) => format!("\"{modified:x}-{size:x}-{enc}\""),
+            None => format!("\"{modified:x}-{size:x}\""),
+        }
     }
 
     /// Find a precompressed sibling (`x.js.br`, `x.js.gz`) the client accepts.
@@ -400,16 +433,18 @@ impl StaticFilesMiddleware {
         if !self.config.precompressed {
             return None;
         }
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        for (coding, suffix) in [("br", "br"), ("gzip", "gz")] {
+        for (coding, suffix) in [("br", ".br"), ("gzip", ".gz")] {
             if !accepts_encoding(accept_encoding, coding) {
                 continue;
             }
-            let candidate = path.with_extension(format!("{ext}.{suffix}"));
-            let Ok(canonical) = candidate.canonicalize() else {
+            // Append to the full name: `LICENSE` -> `LICENSE.gz`, `app.js`
+            // -> `app.js.gz` (`with_extension` gave `LICENSE..gz`).
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            let Ok(canonical) = PathBuf::from(name).canonicalize() else {
                 continue;
             };
-            if self.within_root(&canonical) && canonical.is_file() {
+            if self.allowed(&canonical) && canonical.is_file() {
                 return Some((canonical, coding));
             }
         }
@@ -427,7 +462,7 @@ impl StaticFilesMiddleware {
                 // request path: re-check the result like any other path.
                 let index_path = path.join(index);
                 if let Ok(canonical) = index_path.canonicalize() {
-                    if self.within_root(&canonical) && canonical.is_file() {
+                    if self.allowed(&canonical) && canonical.is_file() {
                         return self.serve_file(&canonical, request);
                     }
                 }
@@ -454,33 +489,11 @@ impl StaticFilesMiddleware {
             .map(|(p, e)| (p, Some(e)))
             .unwrap_or_else(|| (path.to_path_buf(), None));
 
-        // Check If-None-Match (ETag)
-        if self.config.etag {
-            let etag = self.generate_etag(&metadata);
-            if let Some(if_none_match) = request.headers.get("if-none-match") {
-                if if_none_match == &etag {
-                    let mut response = Response::new(304);
-                    response.set_header("ETag", &etag);
-                    return Some(response);
-                }
-            }
-        }
-
-        // Check If-Modified-Since
-        if let Some(if_modified_since) = request.headers.get("if-modified-since") {
-            if let Ok(modified) = metadata.modified() {
-                // Simple comparison - could be more sophisticated
-                let modified_str = format_http_date(modified);
-                if &modified_str == if_modified_since {
-                    return Some(Response::new(304));
-                }
-            }
-        }
-
         // The file is not read here: this hook runs on the server thread, and a
         // large or cold file would stall every connection. The response carries
         // the path and the server reads it with `tokio::fs` (blocking pool).
-        let served_len = fs::metadata(&file_path).ok()?.len();
+        let served_meta = fs::metadata(&file_path).ok()?;
+        let served_len = served_meta.len();
         if served_len > self.config.max_file_size {
             return None;
         }
@@ -489,8 +502,46 @@ impl StaticFilesMiddleware {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         let content_type = mime_type_for_extension(ext);
 
-        // Build response
+        // Validator / caching headers, shared by the 200 and the 304.
         let mut response = Response::new(200);
+        response.set_header(
+            "Cache-Control",
+            &self.get_cache_control(path).to_header_value(),
+        );
+        let etag = self
+            .config
+            .etag
+            .then(|| self.generate_etag(&served_meta, encoding));
+        if let Some(ref etag) = etag {
+            response.set_header("ETag", etag);
+        }
+        let modified = metadata.modified().ok();
+        if let Some(modified) = modified {
+            response.set_header("Last-Modified", &format_http_date(modified));
+        }
+        if self.config.precompressed {
+            super::add_vary(&mut response, "Accept-Encoding");
+        }
+        for (name, value) in &self.config.custom_headers {
+            response.set_header(name, value);
+        }
+
+        // Conditional GET (RFC 9110 §13.2.2): If-None-Match wins; then
+        // If-Modified-Since.
+        let not_modified = match request.headers.get("if-none-match") {
+            Some(inm) => etag
+                .as_deref()
+                .is_some_and(|tag| if_none_match_matches(inm, tag)),
+            None => match (request.headers.get("if-modified-since"), modified) {
+                (Some(ims), Some(modified)) => not_modified_since(ims, modified),
+                _ => false,
+            },
+        };
+        if not_modified {
+            response.status = 304;
+            return Some(response);
+        }
+
         response.set_header("Content-Type", content_type);
         if ext.eq_ignore_ascii_case("svg") {
             // An SVG opened directly is a document that can run script; served
@@ -500,32 +551,10 @@ impl StaticFilesMiddleware {
                 "default-src 'none'; style-src 'unsafe-inline'; sandbox",
             );
         }
-        response.set_header(
-            "Cache-Control",
-            &self.get_cache_control(path).to_header_value(),
-        );
-
-        // Add ETag
-        if self.config.etag {
-            response.set_header("ETag", &self.generate_etag(&metadata));
-        }
-
-        // Add Last-Modified
-        if let Ok(modified) = metadata.modified() {
-            response.set_header("Last-Modified", &format_http_date(modified));
-        }
 
         // Add Content-Encoding if precompressed
         if let Some(enc) = encoding {
             response.set_header("Content-Encoding", enc);
-        }
-        if self.config.precompressed {
-            super::add_vary(&mut response, "Accept-Encoding");
-        }
-
-        // Add custom headers
-        for (name, value) in &self.config.custom_headers {
-            response.set_header(name, value);
         }
 
         if request.method == "HEAD" {
@@ -551,8 +580,8 @@ impl StaticFilesMiddleware {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().to_string();
 
-            // Skip hidden files
-            if name.starts_with('.') {
+            // Skip hidden files (the configured patterns, `.` by default)
+            if self.is_hidden_name(&name) {
                 continue;
             }
 
@@ -606,6 +635,12 @@ impl Middleware for StaticFilesMiddleware {
 
     fn name(&self) -> &str {
         "static_files"
+    }
+
+    fn serves_unrouted(&self, method: &str, path: &str) -> bool {
+        // Files are not registered routes: claim GET/HEAD under the mount so
+        // the router's fast-404 lets `before` serve them (after auth etc.).
+        (method == "GET" || method == "HEAD") && self.under_mount(path)
     }
 }
 
@@ -722,6 +757,147 @@ mod tests {
             format_http_date(UNIX_EPOCH),
             "Thu, 01 Jan 1970 00:00:00 GMT"
         );
+    }
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cello-static-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_to_hidden_file_is_refused() {
+        let dir = temp_root("symlink");
+        fs::write(dir.join(".env"), "SECRET=1").unwrap();
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        fs::write(dir.join(".git/config"), "x").unwrap();
+        std::os::unix::fs::symlink(dir.join(".env"), dir.join("config.txt")).unwrap();
+        std::os::unix::fs::symlink(dir.join(".git"), dir.join("repo")).unwrap();
+        let mw = StaticFilesMiddleware::new("/static", dir.to_str().unwrap());
+        assert!(mw.resolve_path("/static/config.txt").is_none());
+        assert!(mw.resolve_path("/static/repo/config").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hidden_index_and_precompressed_symlinks_are_refused() {
+        let dir = temp_root("hidx");
+        fs::create_dir_all(dir.join("docs")).unwrap();
+        fs::write(dir.join(".secret"), "S").unwrap();
+        std::os::unix::fs::symlink(dir.join(".secret"), dir.join("docs/index.html")).unwrap();
+        fs::write(dir.join("app.js"), "plain").unwrap();
+        std::os::unix::fs::symlink(dir.join(".secret"), dir.join("app.js.gz")).unwrap();
+        let mw = StaticFilesMiddleware::new("/static", dir.to_str().unwrap());
+        assert!(mw
+            .serve_file(&dir.join("docs"), &Request::default())
+            .is_none());
+        assert!(mw.find_precompressed(&dir.join("app.js"), "gzip").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn precompressed_sibling_for_extensionless_file() {
+        let dir = temp_root("license");
+        fs::write(dir.join("LICENSE"), "MIT").unwrap();
+        fs::write(dir.join("LICENSE.gz"), "gz").unwrap();
+        let mw = StaticFilesMiddleware::new("/static", dir.to_str().unwrap());
+        let (p, enc) = mw.find_precompressed(&dir.join("LICENSE"), "gzip").unwrap();
+        assert_eq!(enc, "gzip");
+        assert!(p.ends_with("LICENSE.gz"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoded_nul_is_refused() {
+        let dir = temp_root("nul");
+        fs::write(dir.join("a.txt"), "x").unwrap();
+        let mw = StaticFilesMiddleware::new("/static", dir.to_str().unwrap());
+        assert!(mw.resolve_path("/static/a.txt%00.png").is_none());
+        assert!(mw.resolve_path("/static/a.txt").is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_duration_multibyte_does_not_panic() {
+        assert_eq!(parse_duration_str("10\u{00e9}").as_secs(), 0);
+        assert_eq!(parse_duration_str("\u{1F600}").as_secs(), 0);
+        assert_eq!(parse_duration_str("90").as_secs(), 90);
+    }
+
+    #[test]
+    fn variant_etags_and_conditional_requests() {
+        let dir = temp_root("etag");
+        fs::write(dir.join("app.js"), "plain-body").unwrap();
+        fs::write(dir.join("app.js.gz"), "gz").unwrap();
+        let mw = StaticFilesMiddleware::with_config(
+            StaticFilesConfig::new("/static", dir.to_str().unwrap()).cache_str("1h"),
+        );
+        let path = dir.join("app.js");
+        let get = |headers: &[(&str, &str)]| {
+            let mut r = Request::new("GET", "/static/app.js");
+            for (k, v) in headers {
+                r.headers.insert(k.to_string(), v.to_string());
+            }
+            mw.serve_file(&path, &r).unwrap()
+        };
+        let identity = get(&[]);
+        let gzip = get(&[("accept-encoding", "gzip")]);
+        let tag = identity.header("ETag").unwrap().to_string();
+        assert_ne!(Some(tag.as_str()), gzip.header("ETag"));
+
+        for inm in [
+            tag.clone(),
+            format!("W/{tag}"),
+            format!("\"zzz\", {tag}"),
+            "*".into(),
+        ] {
+            let r = get(&[("if-none-match", &inm)]);
+            assert_eq!(r.status, 304, "{inm}");
+            assert_eq!(r.header("Cache-Control"), Some("public, max-age=3600"));
+            assert!(r.header("Last-Modified").is_some());
+            assert!(r.header("Vary").is_some());
+            assert!(r.header("Content-Encoding").is_none());
+        }
+        assert_eq!(get(&[("if-none-match", "\"other\"")]).status, 200);
+
+        let lm = identity.header("Last-Modified").unwrap().to_string();
+        assert_eq!(get(&[("if-modified-since", &lm)]).status, 304);
+        assert_eq!(
+            get(&[("if-modified-since", "Thu, 01 Jan 1970 00:00:00 GMT")]).status,
+            200
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dir_listing_honours_custom_hidden_patterns() {
+        let dir = temp_root("listing");
+        fs::write(dir.join("public.txt"), "x").unwrap();
+        fs::write(dir.join("_private.txt"), "x").unwrap();
+        let mw = StaticFilesMiddleware::with_config(
+            StaticFilesConfig::new("/static", dir.to_str().unwrap())
+                .no_index()
+                .dir_listing(true)
+                .hide_pattern("_"),
+        );
+        let r = mw.serve_file(&dir, &Request::default()).unwrap();
+        let body = String::from_utf8_lossy(r.body_bytes()).to_string();
+        assert!(body.contains("public.txt"));
+        assert!(!body.contains("_private"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn claims_unrouted_get_under_mount() {
+        let mw = StaticFilesMiddleware::new("/static", "./public");
+        assert!(mw.serves_unrouted("GET", "/static/app.js"));
+        assert!(mw.serves_unrouted("HEAD", "/static"));
+        assert!(!mw.serves_unrouted("POST", "/static/app.js"));
+        assert!(!mw.serves_unrouted("GET", "/staticx/app.js"));
+        assert!(!mw.serves_unrouted("GET", "/api"));
     }
 
     #[test]

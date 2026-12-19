@@ -193,14 +193,16 @@ impl<T: Send + Sync + Clone + 'static> Provider for ValueProvider<T> {
 /// Container for managing dependencies.
 #[derive(Clone)]
 pub struct DependencyContainer {
-    /// Registered providers
-    providers: Arc<RwLock<HashMap<TypeId, Box<dyn Provider>>>>,
+    /// Registered providers. `Arc` so a provider can be cloned out and run
+    /// without holding the map's lock (a provider that resolves another
+    /// dependency must not re-enter a read lock a writer may be waiting on).
+    providers: Arc<RwLock<HashMap<TypeId, Arc<dyn Provider>>>>,
     /// Async providers
     async_providers: Arc<RwLock<HashMap<TypeId, Arc<dyn AsyncProvider>>>>,
     /// Singleton cache
     singleton_cache: Arc<RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>,
     /// Override providers (for testing)
-    overrides: Arc<RwLock<HashMap<TypeId, Box<dyn Provider>>>>,
+    overrides: Arc<RwLock<HashMap<TypeId, Arc<dyn Provider>>>>,
     /// Named Python singletons
     py_singletons: Arc<RwLock<HashMap<String, PyObject>>>,
     /// PERF: Cached flag to avoid RwLock read on every request
@@ -223,7 +225,9 @@ impl DependencyContainer {
     /// Register a provider.
     pub fn register<T: 'static>(&self, provider: Box<dyn Provider>) {
         let type_id = TypeId::of::<T>();
-        self.providers.write().insert(type_id, provider);
+        self.providers.write().insert(type_id, Arc::from(provider));
+        // A cached singleton from a replaced provider must not outlive it.
+        self.singleton_cache.write().remove(&type_id);
     }
 
     /// Register an async provider.
@@ -270,34 +274,47 @@ impl DependencyContainer {
     /// Override a provider (useful for testing).
     pub fn override_provider<T: 'static>(&self, provider: Box<dyn Provider>) {
         let type_id = TypeId::of::<T>();
-        self.overrides.write().insert(type_id, provider);
+        self.overrides.write().insert(type_id, Arc::from(provider));
+        // The singleton cache is keyed by type: evict the original's value so
+        // the override is actually used (and vice versa on clear).
+        self.singleton_cache.write().remove(&type_id);
     }
 
     /// Clear override for a type.
     pub fn clear_override<T: 'static>(&self) {
         let type_id = TypeId::of::<T>();
-        self.overrides.write().remove(&type_id);
+        if self.overrides.write().remove(&type_id).is_some() {
+            self.singleton_cache.write().remove(&type_id);
+        }
     }
 
     /// Clear all overrides.
     pub fn clear_all_overrides(&self) {
-        self.overrides.write().clear();
+        let removed: Vec<TypeId> = self.overrides.write().drain().map(|(k, _)| k).collect();
+        if !removed.is_empty() {
+            let mut cache = self.singleton_cache.write();
+            for type_id in removed {
+                cache.remove(&type_id);
+            }
+        }
     }
 
     /// Get a dependency.
     pub fn get<T: Clone + Send + Sync + 'static>(&self, request: &Request) -> DependencyResult<T> {
         let type_id = TypeId::of::<T>();
 
-        // Check overrides first (for testing)
-        if let Some(provider) = self.overrides.read().get(&type_id) {
-            return self.resolve_provider::<T>(provider.as_ref(), request);
-        }
-
-        // Get the provider
-        let providers = self.providers.read();
-        let provider = providers
-            .get(&type_id)
-            .ok_or_else(|| DependencyError::NotFound(std::any::type_name::<T>().to_string()))?;
+        // Check overrides first (for testing). Each provider is cloned out
+        // so no lock is held while it runs.
+        let overridden = self.overrides.read().get(&type_id).cloned();
+        let provider = match overridden {
+            Some(p) => p,
+            None => self
+                .providers
+                .read()
+                .get(&type_id)
+                .cloned()
+                .ok_or_else(|| DependencyError::NotFound(std::any::type_name::<T>().to_string()))?,
+        };
 
         self.resolve_provider::<T>(provider.as_ref(), request)
     }

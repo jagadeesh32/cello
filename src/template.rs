@@ -109,11 +109,29 @@ impl TemplateEngine {
             }
         }
 
-        // Build file path
+        // Build file path. The name must stay inside `template_dir`: an
+        // absolute name would replace the directory and `..` would climb out
+        // of it (arbitrary file read).
+        let rel = std::path::Path::new(name);
+        if rel.components().any(|c| {
+            !matches!(
+                c,
+                std::path::Component::Normal(_) | std::path::Component::CurDir
+            )
+        }) {
+            return Err(format!("Invalid template name '{name}'"));
+        }
         let mut path = self.config.template_dir.clone();
-        path.push(name);
+        path.push(rel);
         if !name.ends_with(&self.config.extension) {
             path.set_extension(self.config.extension.trim_start_matches('.'));
+        }
+        // Symlinks inside the directory must not lead outside it either.
+        if let (Ok(root), Ok(real)) = (self.config.template_dir.canonicalize(), path.canonicalize())
+        {
+            if !real.starts_with(&root) {
+                return Err(format!("Invalid template name '{name}'"));
+            }
         }
 
         // Read file
@@ -140,40 +158,57 @@ impl TemplateEngine {
         template: &str,
         context: &TemplateContext,
     ) -> Result<String, String> {
-        let mut result = template.to_string();
-
-        // Simple variable substitution: {{ variable }}
-        for (key, value) in &context.data {
-            let pattern = format!("{{{{ {key} }}}}");
-            let replacement = match value {
-                serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Number(n) => n.to_string(),
-                serde_json::Value::Bool(b) => b.to_string(),
-                serde_json::Value::Null => "".to_string(),
-                _ => serde_json::to_string(value).unwrap_or_default(),
+        // Single pass over the template: `{{ key }}` / `{{key}}` is replaced by
+        // the HTML-escaped value; unknown placeholders are left as they are.
+        // Substituted values are never rescanned, so a value containing
+        // `{{ other }}` cannot inject a second substitution.
+        let mut result = String::with_capacity(template.len());
+        let mut rest = template;
+        while let Some(start) = rest.find("{{") {
+            result.push_str(&rest[..start]);
+            let after = &rest[start + 2..];
+            let Some(end) = after.find("}}") else {
+                result.push_str(&rest[start..]);
+                rest = "";
+                break;
             };
-            result = result.replace(&pattern, &replacement);
+            let key = after[..end].trim();
+            match context.data.get(key) {
+                Some(value) => {
+                    let text = match value {
+                        serde_json::Value::String(s) => s.clone(),
+                        serde_json::Value::Number(n) => n.to_string(),
+                        serde_json::Value::Bool(b) => b.to_string(),
+                        serde_json::Value::Null => String::new(),
+                        _ => serde_json::to_string(value).unwrap_or_default(),
+                    };
+                    html_escape_into(&mut result, &text);
+                }
+                None => result.push_str(&rest[start..start + 2 + end + 2]),
+            }
+            rest = &after[end + 2..];
         }
-
-        // Also handle {{ variable }} without spaces
-        for (key, value) in &context.data {
-            let pattern = format!("{{{{{key}}}}}");
-            let replacement = match value {
-                serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Number(n) => n.to_string(),
-                serde_json::Value::Bool(b) => b.to_string(),
-                serde_json::Value::Null => "".to_string(),
-                _ => serde_json::to_string(value).unwrap_or_default(),
-            };
-            result = result.replace(&pattern, &replacement);
-        }
-
+        result.push_str(rest);
         Ok(result)
     }
 
     /// Clear the template cache.
     pub fn clear_cache(&self) {
         self.cache.write().clear();
+    }
+}
+
+/// Append `text` to `out` with HTML special characters escaped.
+fn html_escape_into(out: &mut String, text: &str) {
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(c),
+        }
     }
 }
 
@@ -215,6 +250,8 @@ impl PyTemplateEngine {
         for (key, value) in context {
             if let Ok(s) = value.extract::<String>(py) {
                 ctx.insert(&key, s);
+            } else if value.as_ref(py).is_instance_of::<pyo3::types::PyBool>() {
+                ctx.insert(&key, value.extract::<bool>(py)?);
             } else if let Ok(n) = value.extract::<i64>(py) {
                 ctx.insert(&key, n);
             } else if let Ok(f) = value.extract::<f64>(py) {
@@ -244,6 +281,8 @@ impl PyTemplateEngine {
         for (key, value) in context {
             if let Ok(s) = value.extract::<String>(py) {
                 ctx.insert(&key, s);
+            } else if value.as_ref(py).is_instance_of::<pyo3::types::PyBool>() {
+                ctx.insert(&key, value.extract::<bool>(py)?);
             } else if let Ok(n) = value.extract::<i64>(py) {
                 ctx.insert(&key, n);
             } else if let Ok(f) = value.extract::<f64>(py) {
@@ -304,5 +343,24 @@ mod tests {
         let result = engine.render_string("<h1>{{title}}</h1>", &ctx);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), "<h1>Test</h1>");
+    }
+
+    #[test]
+    fn test_render_string_escapes_and_does_not_rescan() {
+        let engine = TemplateEngine::default();
+        let mut ctx = TemplateContext::new();
+        ctx.insert("a", "<b>{{ b }}</b>");
+        ctx.insert("b", "secret");
+        let out = engine.render_string("{{ a }} {{ missing }}", &ctx).unwrap();
+        assert_eq!(out, "&lt;b&gt;{{ b }}&lt;/b&gt; {{ missing }}");
+    }
+
+    #[test]
+    fn test_load_template_rejects_traversal() {
+        let engine = TemplateEngine::with_dir("templates");
+        for bad in ["../../etc/passwd", "/etc/passwd", "a/../../x"] {
+            let err = engine.load_template(bad).unwrap_err();
+            assert!(err.starts_with("Invalid template name"), "{bad}: {err}");
+        }
     }
 }

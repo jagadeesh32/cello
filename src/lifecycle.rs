@@ -146,74 +146,68 @@ impl PyHook {
         Python::with_gil(|py| {
             let result = self.handler.call0(py).map_err(|e| e.to_string())?;
             if self.is_async {
-                Self::run_coroutine(py, &result)?;
+                Self::run_coroutine(py, result.as_ref(py))?;
             }
             Ok(())
         })
     }
 
-    /// Drive a coroutine to completion, handling both running and idle event loops.
+    /// Drive a coroutine to completion on the persistent event loop (so
+    /// loop-bound resources created by other hooks/handlers stay usable).
     ///
-    /// `asyncio.run()` raises `RuntimeError` when a loop is already running (e.g. during
-    /// shutdown triggered from an async context). In that case we schedule the coroutine
-    /// onto the running loop from this (Tokio/non-loop) thread via `run_coroutine_threadsafe`
-    /// and block until it completes.
-    fn run_coroutine(py: Python<'_>, coro: &PyObject) -> Result<(), String> {
+    /// From a thread that is itself running an event loop this cannot block —
+    /// `run_coroutine_threadsafe(..).result()` on the loop's own thread waits
+    /// for work that thread would have to run, a self-deadlock — so it is an
+    /// error there instead.
+    fn run_coroutine<'py>(py: Python<'py>, coro: &'py PyAny) -> Result<&'py PyAny, String> {
         let asyncio = py.import("asyncio").map_err(|e| e.to_string())?;
-        // get_running_loop() raises RuntimeError when no loop is running; .ok() → None.
-        if let Ok(running_loop) = asyncio.call_method0("get_running_loop") {
-            let future = asyncio
-                .call_method1("run_coroutine_threadsafe", (coro, running_loop))
-                .map_err(|e| e.to_string())?;
-            future.call_method0("result").map_err(|e| e.to_string())?;
-        } else {
-            asyncio
-                .call_method1("run", (coro,))
-                .map_err(|e| e.to_string())?;
+        // get_running_loop() succeeds only on a thread that is running a loop.
+        if asyncio.call_method0("get_running_loop").is_ok() {
+            let _ = coro.call_method0("close");
+            return Err(
+                "async hook cannot be run synchronously from inside a running event loop"
+                    .to_string(),
+            );
         }
-        Ok(())
+        crate::async_loop::run_coroutine_blocking(py, coro).map(|r| r.into_ref(py))
     }
 
-    /// Execute with request argument.
+    /// Execute with request argument. Changes the hook makes to the request
+    /// (headers, context, ...) are copied back.
     pub fn execute_with_request(&self, request: &mut Request) -> HookResult {
         Python::with_gil(|py| {
+            let cell = Py::new(py, request.clone()).map_err(|e| e.to_string())?;
             let result = self
                 .handler
-                .call1(py, (request.clone(),))
+                .call1(py, (cell.clone_ref(py),))
                 .map_err(|e| e.to_string())?;
-
-            if self.is_async {
-                let asyncio = py.import("asyncio").map_err(|e| e.to_string())?;
-                let awaited = asyncio
-                    .call_method1("run", (result,))
-                    .map_err(|e| e.to_string())?;
-
-                // Check return value
-                return Self::parse_hook_result(py, awaited);
-            }
-
-            Self::parse_hook_result(py, result.as_ref(py))
+            let result = if self.is_async {
+                Self::run_coroutine(py, result.as_ref(py))?
+            } else {
+                result.into_ref(py)
+            };
+            *request = cell.borrow(py).clone();
+            Self::parse_hook_result(py, result)
         })
     }
 
-    /// Execute with request and response arguments.
+    /// Execute with request and response arguments. Changes the hook makes to
+    /// the response object are copied back (a returned `Response` still
+    /// replaces it).
     pub fn execute_with_response(&self, request: &Request, response: &mut Response) -> HookResult {
         Python::with_gil(|py| {
+            let resp_cell = Py::new(py, response.clone()).map_err(|e| e.to_string())?;
             let result = self
                 .handler
-                .call1(py, (request.clone(), response.clone()))
+                .call1(py, (request.clone(), resp_cell.clone_ref(py)))
                 .map_err(|e| e.to_string())?;
-
-            if self.is_async {
-                let asyncio = py.import("asyncio").map_err(|e| e.to_string())?;
-                let awaited = asyncio
-                    .call_method1("run", (result,))
-                    .map_err(|e| e.to_string())?;
-
-                return Self::parse_hook_result(py, awaited);
-            }
-
-            Self::parse_hook_result(py, result.as_ref(py))
+            let result = if self.is_async {
+                Self::run_coroutine(py, result.as_ref(py))?
+            } else {
+                result.into_ref(py)
+            };
+            *response = resp_cell.borrow(py).clone();
+            Self::parse_hook_result(py, result)
         })
     }
 

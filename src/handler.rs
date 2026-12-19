@@ -47,10 +47,6 @@ pub enum HandlerResult {
 struct HandlerMeta {
     /// The Python handler callable
     handler: PyObject,
-    /// Whether this handler is async (returns coroutine)
-    is_async: AtomicBool,
-    /// Whether we've determined the async status yet
-    async_checked: AtomicBool,
     /// Cached DI parameter names -> dependency names (empty if no DI needed)
     di_params: RwLock<Option<Vec<(String, String)>>>,
     /// Whether DI params have been resolved
@@ -122,8 +118,6 @@ impl HandlerRegistry {
 
         let meta = Arc::new(HandlerMeta {
             handler,
-            is_async: AtomicBool::new(false),
-            async_checked: AtomicBool::new(false),
             di_params: RwLock::new(None),
             di_checked: AtomicBool::new(false),
             offload: AtomicBool::new(false),
@@ -299,7 +293,7 @@ impl HandlerRegistry {
                         .map_err(|e| format!("Handler channel error: {e}"))?,
                 }
             }
-            (None, Some(rx)) => rx
+            (None, Some((rx, _cancel_on_drop))) => rx
                 .await
                 .map_err(|e| format!("Handler channel error: {e}"))?,
             (None, None) => unreachable!("a coroutine is always submitted"),
@@ -351,12 +345,17 @@ impl HandlerRegistry {
 /// to wait for the GIL again. (Previously a blocking-pool thread was parked on
 /// `Future.result()` for every request and both it and the server thread
 /// re-acquired the GIL afterwards: two extra thread hand-offs per request.)
-fn submit_and_serialize(
-    py: Python<'_>,
-    coro: &PyAny,
-) -> Result<tokio::sync::oneshot::Receiver<Result<HandlerResult, String>>, String> {
+///
+/// The returned guard cancels the coroutine's task if dropped before it
+/// finished (handler timeout → 504, client gone), so abandoned work stops.
+type Submitted = (
+    tokio::sync::oneshot::Receiver<Result<HandlerResult, String>>,
+    crate::async_loop::CancelOnDrop,
+);
+
+fn submit_and_serialize(py: Python<'_>, coro: &PyAny) -> Result<Submitted, String> {
     let (tx, rx) = tokio::sync::oneshot::channel();
-    crate::async_loop::submit_coroutine(
+    let guard = crate::async_loop::submit_coroutine_cancellable(
         py,
         coro,
         Box::new(move |py, outcome| {
@@ -373,7 +372,7 @@ fn submit_and_serialize(
         }),
     )
     .map_err(|e| format!("Async handler error: {e}"))?;
-    Ok(rx)
+    Ok((rx, guard))
 }
 
 /// A serialized handler return value.
@@ -485,7 +484,7 @@ fn call_handler(
     let started = time_it.then(Instant::now);
     let call_result: PyObject = if has_dependencies {
         // DI resolution — cache parameter info on first call
-        if !meta.di_checked.load(Ordering::Relaxed) {
+        if !meta.di_checked.load(Ordering::Acquire) {
             let mut di_params = Vec::new();
             if let Ok(inspect) = py.import("inspect") {
                 if let Ok(sig) = inspect.call_method1("signature", (meta.handler.as_ref(py),)) {
@@ -520,7 +519,7 @@ fn call_handler(
                 }
             }
             *meta.di_params.write() = Some(di_params);
-            meta.di_checked.store(true, Ordering::Relaxed);
+            meta.di_checked.store(true, Ordering::Release);
         }
 
         let di_guard = meta.di_params.read();
@@ -556,19 +555,13 @@ fn call_handler(
             .map_err(|e| format!("Handler error: {e}"))?
     };
 
-    // Cache async detection per handler (first call probes, then reads atomically)
-    let is_coro = if meta.async_checked.load(Ordering::Relaxed) {
-        meta.is_async.load(Ordering::Relaxed)
-    } else {
-        let is_async = py
-            .import("inspect")
-            .and_then(|inspect| inspect.call_method1("iscoroutine", (call_result.as_ref(py),)))
-            .and_then(|r| r.is_true())
-            .unwrap_or(false);
-        meta.is_async.store(is_async, Ordering::Relaxed);
-        meta.async_checked.store(true, Ordering::Relaxed);
-        is_async
-    };
+    // Async detection per call, not cached per handler: a sync wrapper may
+    // return a coroutine on some calls only (and an "async" callable a plain
+    // value), and a cached answer then broke those calls. Plain dict/list/str/
+    // None/Response returns and native coroutines are classified by type-pointer
+    // compares; only unusual objects pay for `inspect.iscoroutine`.
+    let result_ref = call_result.as_ref(py);
+    let is_coro = !plainly_not_coroutine(result_ref) && is_coroutine(py, result_ref);
 
     // PyObject (Py<PyAny>) is Send — safe to move out of GIL closure
     Ok((
@@ -576,6 +569,39 @@ fn call_handler(
         is_coro,
         started.map(|s| s.elapsed()).unwrap_or_default(),
     ))
+}
+
+/// Types a handler commonly returns that are never coroutines (exact-type
+/// pointer compares, no Python call).
+#[inline]
+fn plainly_not_coroutine(obj: &PyAny) -> bool {
+    use pyo3::types::{PyDict, PyList, PyString};
+    obj.is_none()
+        || obj.is_exact_instance_of::<PyDict>()
+        || obj.is_exact_instance_of::<PyList>()
+        || obj.is_exact_instance_of::<PyString>()
+        || obj.is_instance_of::<crate::response::Response>()
+}
+
+/// `inspect.iscoroutine(obj)`: an exact native coroutine is recognised by a
+/// type-pointer compare; anything else asks `inspect` (looked up once).
+fn is_coroutine(py: Python<'_>, obj: &PyAny) -> bool {
+    static CORO_TYPE: pyo3::sync::GILOnceCell<PyObject> = pyo3::sync::GILOnceCell::new();
+    if let Ok(t) = CORO_TYPE.get_or_try_init(py, || {
+        py.import("types")?.getattr("CoroutineType").map(Into::into)
+    }) {
+        if obj.get_type().is(t.as_ref(py)) {
+            return true;
+        }
+    }
+    static ISCOROUTINE: pyo3::sync::GILOnceCell<PyObject> = pyo3::sync::GILOnceCell::new();
+    ISCOROUTINE
+        .get_or_try_init(py, || {
+            py.import("inspect")?.getattr("iscoroutine").map(Into::into)
+        })
+        .and_then(|f| f.call1(py, (obj,)))
+        .and_then(|r| r.is_true(py))
+        .unwrap_or(false)
 }
 
 impl Default for HandlerRegistry {

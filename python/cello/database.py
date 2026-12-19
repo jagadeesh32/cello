@@ -131,9 +131,9 @@ def _install_transaction_hooks() -> None:
         return await orig_aexit(self, exc_type, exc, tb)
 
     def tracking(orig):
-        async def method(self, *args):
+        async def method(self, *args, **kwargs):
             try:
-                return await orig(self, *args)
+                return await orig(self, *args, **kwargs)
             except Exception as exc:
                 state = _TX_STATE.get(id(self))
                 if state is not None and not state.failed:

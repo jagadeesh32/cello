@@ -71,6 +71,20 @@ import uuid
 from typing import Any, Callable, Dict, Optional, Type
 
 
+
+def _checked_fields(cls: type, kwargs: dict) -> dict:
+    """Reject keyword fields that would shadow the object's own attributes.
+
+    Commands and queries are often built straight from request JSON
+    (``Command(**request.json())``); a field named ``validate``, ``id`` or
+    ``timestamp`` (or any ``_private`` name) would otherwise replace a method
+    or spoof the generated id/time.
+    """
+    for key in kwargs:
+        if key.startswith("_") or key in ("id", "timestamp") or hasattr(cls, key):
+            raise ValueError(f"{cls.__name__}: field name {key!r} is reserved")
+    return kwargs
+
 class Command:
     """
     Base class for CQRS commands.
@@ -108,7 +122,7 @@ class Command:
         """
         self.id: str = str(uuid.uuid4())
         self.timestamp: float = time.time()
-        self.__dict__.update(kwargs)
+        self.__dict__.update(_checked_fields(type(self), kwargs))
 
     @property
     def command_type(self) -> str:
@@ -203,7 +217,7 @@ class Query:
         """
         self.id: str = str(uuid.uuid4())
         self.timestamp: float = time.time()
-        self.__dict__.update(kwargs)
+        self.__dict__.update(_checked_fields(type(self), kwargs))
 
     @property
     def query_type(self) -> str:

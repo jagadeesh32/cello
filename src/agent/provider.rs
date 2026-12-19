@@ -99,9 +99,13 @@ impl Provider {
         max_retries: u32,
         headers: Vec<(String, String)>,
     ) -> Result<Self, ProviderError> {
+        // No redirects: reqwest strips only `Authorization`/`Cookie` on a
+        // cross-host redirect, so `x-api-key` and custom credential headers
+        // would be forwarded to wherever a 3xx points.
         let client = reqwest::Client::builder()
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ProviderError::new(format!("could not build HTTP client: {e}")))?;
         let base_url = base_url
@@ -154,8 +158,24 @@ impl Provider {
                 status: None,
                 retryable: false,
             })?;
-            let Some(chunk) = chunk else { break };
-            for (event, data) in parser.feed(&chunk) {
+            let Some(chunk) = chunk else {
+                // A last event without the closing blank line still counts.
+                for (event, data) in parser.finish() {
+                    for out in acc.handle(&event, &data)? {
+                        if let Some(tx) = events {
+                            if tx.send(out).await.is_err() {
+                                return Err(ProviderError::new("stream consumer closed"));
+                            }
+                        }
+                    }
+                }
+                break;
+            };
+            let events_in_chunk = parser.feed(&chunk);
+            if parser.pending_len() > MAX_SSE_EVENT {
+                return Err(ProviderError::new("stream event exceeds the size limit"));
+            }
+            for (event, data) in events_in_chunk {
                 for out in acc.handle(&event, &data)? {
                     if let Some(tx) = events {
                         // The consumer went away: stop reading the stream.
@@ -195,16 +215,25 @@ impl Provider {
                     }
                 }
             };
+            // Custom headers replace the defaults of the same name instead of
+            // adding a second value.
+            let mut custom = reqwest::header::HeaderMap::new();
             for (k, v) in &self.headers {
-                req = req.header(k.as_str(), v.as_str());
+                let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
+                    .map_err(|e| ProviderError::new(format!("invalid header name {k:?}: {e}")))?;
+                let value = reqwest::header::HeaderValue::from_str(v).map_err(|e| {
+                    ProviderError::new(format!("invalid value for header {k:?}: {e}"))
+                })?;
+                custom.insert(name, value);
             }
+            req = req.headers(custom);
             let result = req.body(body.clone()).send().await;
             let err = match result {
                 Ok(resp) if resp.status().is_success() => return Ok(resp),
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let wait = retry_after(resp.headers());
-                    let text = resp.text().await.unwrap_or_default();
+                    let text = read_capped(resp, MAX_ERROR_BODY).await;
                     let err = ProviderError {
                         message: format!(
                             "{} API error {status}: {}",
@@ -217,18 +246,23 @@ impl Provider {
                     (err, wait)
                 }
                 Err(e) => {
+                    // A request that could not be built (bad URL, ...) fails
+                    // the same way every time: do not retry it.
+                    let retryable = !e.is_builder();
                     let msg = if e.is_timeout() {
-                        "request timed out".to_string()
+                        "request timed out"
                     } else if e.is_connect() {
-                        "could not connect".to_string()
+                        "could not connect"
+                    } else if e.is_builder() {
+                        "invalid request (check base_url)"
                     } else {
-                        "request failed".to_string()
+                        "request failed"
                     };
                     (
                         ProviderError {
                             message: format!("{} {msg} ({})", self.kind.name(), self.base_url),
                             status: None,
-                            retryable: true,
+                            retryable,
                         },
                         None,
                     )
@@ -253,19 +287,29 @@ fn backoff(attempt: u32) -> Duration {
 }
 
 /// `retry-after-ms` / `retry-after` (seconds), capped at 60 s.
+///
+/// Non-finite values (`NaN`, `inf`) are ignored: `Duration::from_secs_f64`
+/// panics on them, and with `panic = "abort"` a hostile or buggy upstream
+/// could otherwise kill the worker process.
 fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    fn secs(v: f64) -> Option<Duration> {
+        v.is_finite()
+            .then(|| Duration::from_secs_f64(v.clamp(0.0, 60.0)))
+    }
     if let Some(ms) = headers
         .get("retry-after-ms")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<f64>().ok())
+        .and_then(|v| v.trim().parse::<f64>().ok())
     {
-        return Some(Duration::from_secs_f64((ms / 1000.0).clamp(0.0, 60.0)));
+        if let Some(d) = secs(ms / 1000.0) {
+            return Some(d);
+        }
     }
     headers
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<f64>().ok())
-        .map(|s| Duration::from_secs_f64(s.clamp(0.0, 60.0)))
+        .and_then(secs)
 }
 
 /// The provider's error message from an error body, or a trimmed copy of it.
@@ -316,10 +360,20 @@ fn copy_common(request: &Value, out: &mut Map<String, Value>) {
     }
 }
 
+/// Merge `extra` into the provider body. A `null` value removes a default
+/// field (e.g. `{"stream_options": None}` for an OpenAI-compatible server that
+/// rejects it). `stream` cannot be changed: the client always parses a stream.
 fn merge_extra(request: &Value, out: &mut Map<String, Value>) {
     if let Some(Value::Object(extra)) = request.get("extra") {
         for (k, v) in extra {
-            out.insert(k.clone(), v.clone());
+            if k == "stream" {
+                continue;
+            }
+            if v.is_null() {
+                out.remove(k);
+            } else {
+                out.insert(k.clone(), v.clone());
+            }
         }
     }
 }
@@ -330,7 +384,11 @@ pub fn anthropic_body(request: &Value) -> Result<Value, ProviderError> {
     copy_common(request, &mut out);
     out.insert(
         "max_tokens".into(),
-        request.get("max_tokens").cloned().unwrap_or(json!(4096)),
+        request
+            .get("max_tokens")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .unwrap_or(json!(4096)),
     );
     if let Some(system) = request.get("system").filter(|s| !s.is_null()) {
         out.insert("system".into(), system.clone());
@@ -433,7 +491,9 @@ pub fn openai_body(request: &Value) -> Result<Value, ProviderError> {
                     "type": "function",
                     "function": {
                         "name": b.get("name").cloned().unwrap_or(Value::Null),
-                        "arguments": serde_json::to_string(b.get("input").unwrap_or(&json!({}))).unwrap_or_else(|_| "{}".into()),
+                        // A call whose arguments were not valid JSON has
+                        // `input: null`; OpenAI wants an object here.
+                        "arguments": b.get("input").filter(|v| v.is_object()).map(|v| v.to_string()).unwrap_or_else(|| "{}".into()),
                     }
                 })),
                 Some("tool_result") => {
@@ -513,6 +573,26 @@ pub fn openai_body(request: &Value) -> Result<Value, ProviderError> {
 #[derive(Default)]
 pub struct SseParser {
     buf: Vec<u8>,
+    /// Where the next blank-line search starts: bytes before it were already
+    /// scanned, so a long event is not rescanned from the start per chunk.
+    scan: usize,
+}
+
+/// Largest single SSE event (bytes) the provider stream will buffer.
+const MAX_SSE_EVENT: usize = 16 * 1024 * 1024;
+/// Largest error body read from a failed provider response.
+const MAX_ERROR_BODY: usize = 64 * 1024;
+
+/// Read at most `cap` bytes of a response body as (lossy) UTF-8.
+async fn read_capped(mut resp: reqwest::Response, cap: usize) -> String {
+    let mut out = Vec::new();
+    while out.len() < cap {
+        match resp.chunk().await {
+            Ok(Some(c)) => out.extend_from_slice(&c[..c.len().min(cap - out.len())]),
+            _ => break,
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 impl SseParser {
@@ -521,30 +601,53 @@ impl SseParser {
         let mut out = Vec::new();
         loop {
             // An event ends at a blank line (\n\n or \r\n\r\n).
-            let end = find_blank_line(&self.buf);
-            let Some((pos, len)) = end else { break };
+            let Some((pos, len)) = find_blank_line(&self.buf, self.scan.saturating_sub(3)) else {
+                self.scan = self.buf.len();
+                break;
+            };
             let raw: Vec<u8> = self.buf.drain(..pos + len).collect();
-            let text = String::from_utf8_lossy(&raw[..pos]);
-            let mut event = String::new();
-            let mut data: Vec<&str> = Vec::new();
-            for line in text.split('\n') {
-                let line = line.strip_suffix('\r').unwrap_or(line);
-                if let Some(v) = line.strip_prefix("event:") {
-                    event = v.trim().to_string();
-                } else if let Some(v) = line.strip_prefix("data:") {
-                    data.push(v.strip_prefix(' ').unwrap_or(v));
-                }
-            }
-            if !data.is_empty() || !event.is_empty() {
-                out.push((event, data.join("\n")));
-            }
+            self.scan = 0;
+            Self::parse_event(&raw[..pos], &mut out);
         }
         out
     }
+
+    /// Bytes buffered for an event that has not ended yet.
+    pub fn pending_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// End of stream: whatever is buffered is the last event.
+    pub fn finish(&mut self) -> Vec<(String, String)> {
+        let raw = std::mem::take(&mut self.buf);
+        self.scan = 0;
+        let mut out = Vec::new();
+        if !raw.iter().all(|b| b.is_ascii_whitespace()) {
+            Self::parse_event(&raw, &mut out);
+        }
+        out
+    }
+
+    fn parse_event(raw: &[u8], out: &mut Vec<(String, String)>) {
+        let text = String::from_utf8_lossy(raw);
+        let mut event = String::new();
+        let mut data: Vec<&str> = Vec::new();
+        for line in text.split('\n') {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if let Some(v) = line.strip_prefix("event:") {
+                event = v.trim().to_string();
+            } else if let Some(v) = line.strip_prefix("data:") {
+                data.push(v.strip_prefix(' ').unwrap_or(v));
+            }
+        }
+        if !data.is_empty() || !event.is_empty() {
+            out.push((event, data.join("\n")));
+        }
+    }
 }
 
-fn find_blank_line(buf: &[u8]) -> Option<(usize, usize)> {
-    let mut i = 0;
+fn find_blank_line(buf: &[u8], from: usize) -> Option<(usize, usize)> {
+    let mut i = from;
     while i + 1 < buf.len() {
         if buf[i] == b'\n' && buf[i + 1] == b'\n' {
             return Some((i, 2));
@@ -565,6 +668,9 @@ enum Block {
         id: String,
         name: String,
         json: String,
+        /// `input` sent whole in `content_block_start` (used when no
+        /// `input_json_delta` follows).
+        initial: Value,
     },
     Thinking {
         thinking: String,
@@ -583,6 +689,7 @@ pub struct Accumulator {
     /// OpenAI tool calls by their stream index → our block index.
     oa_tools: BTreeMap<u64, usize>,
     oa_text: Option<usize>,
+    oa_last_key: Option<u64>,
     stop_reason: Option<String>,
     usage: Map<String, Value>,
     pub done: bool,
@@ -597,6 +704,7 @@ impl Accumulator {
             blocks: BTreeMap::new(),
             oa_tools: BTreeMap::new(),
             oa_text: None,
+            oa_last_key: None,
             stop_reason: None,
             usage: Map::new(),
             done: false,
@@ -631,7 +739,13 @@ impl Accumulator {
                 let idx = v["index"].as_u64().unwrap_or(0) as usize;
                 let b = &v["content_block"];
                 let block = match b["type"].as_str() {
-                    Some("text") => Block::Text(b["text"].as_str().unwrap_or("").to_string()),
+                    Some("text") => {
+                        let text = b["text"].as_str().unwrap_or("").to_string();
+                        if !text.is_empty() {
+                            out.push(json!({"type": "text_delta", "text": text}));
+                        }
+                        Block::Text(text)
+                    }
                     Some("tool_use") => {
                         let id = b["id"].as_str().unwrap_or("").to_string();
                         let name = b["name"].as_str().unwrap_or("").to_string();
@@ -640,6 +754,7 @@ impl Accumulator {
                             id,
                             name,
                             json: String::new(),
+                            initial: b.get("input").cloned().unwrap_or(Value::Null),
                         }
                     }
                     Some("thinking") => Block::Thinking {
@@ -705,7 +820,7 @@ impl Accumulator {
         }
         let v: Value = serde_json::from_str(data)
             .map_err(|e| ProviderError::new(format!("bad stream chunk: {e}")))?;
-        if v.get("error").is_some() {
+        if v.get("error").is_some_and(|e| !e.is_null()) {
             return Err(ProviderError::new(format!(
                 "openai stream error: {}",
                 error_message(data)
@@ -756,7 +871,7 @@ impl Accumulator {
         }
         if let Some(calls) = d["tool_calls"].as_array() {
             for c in calls {
-                let si = c["index"].as_u64().unwrap_or(0);
+                let si = self.openai_call_key(c);
                 let idx = match self.oa_tools.get(&si) {
                     Some(i) => *i,
                     None => {
@@ -770,13 +885,15 @@ impl Accumulator {
                                 id,
                                 name,
                                 json: String::new(),
+                                initial: Value::Null,
                             },
                         );
                         self.oa_tools.insert(si, i);
                         i
                     }
                 };
-                if let Some(Block::ToolCall { json, name, id }) = self.blocks.get_mut(&idx) {
+                self.oa_last_key = Some(si);
+                if let Some(Block::ToolCall { json, name, id, .. }) = self.blocks.get_mut(&idx) {
                     if id.is_empty() {
                         *id = c["id"].as_str().unwrap_or("").to_string();
                     }
@@ -800,6 +917,33 @@ impl Accumulator {
             );
         }
         Ok(out)
+    }
+
+    /// Which tool call an OpenAI `tool_calls[]` delta belongs to. Streams
+    /// carry an `index`; some compatible servers omit it and send each call
+    /// whole, so without one a new `id` starts a new call and a delta with
+    /// no id continues the previous one.
+    fn openai_call_key(&self, c: &Value) -> u64 {
+        if let Some(i) = c["index"].as_u64() {
+            // Keep explicit indexes clear of the synthetic keys below.
+            return i.min(u64::MAX / 2);
+        }
+        let id = c["id"].as_str().unwrap_or("");
+        if id.is_empty() {
+            if let Some(k) = self.oa_last_key {
+                return k;
+            }
+        } else if let Some(k) = self
+            .oa_tools
+            .iter()
+            .find_map(|(k, i)| match self.blocks.get(i) {
+                Some(Block::ToolCall { id: bid, .. }) if bid == id => Some(*k),
+                _ => None,
+            })
+        {
+            return k;
+        }
+        u64::MAX / 2 + 1 + self.oa_tools.len() as u64
     }
 
     fn merge_usage(&mut self, u: &Map<String, Value>) {
@@ -832,11 +976,16 @@ impl Accumulator {
                     id,
                     name,
                     json: raw,
+                    initial,
                 } => {
                     has_tool = true;
                     let mut block = json!({"type": "tool_call", "id": id, "name": name});
                     let raw = if raw.trim().is_empty() {
-                        "{}".to_string()
+                        if initial.is_object() {
+                            initial.to_string()
+                        } else {
+                            "{}".to_string()
+                        }
                     } else {
                         raw
                     };
@@ -884,6 +1033,19 @@ impl Accumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_after_ignores_non_finite() {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert("retry-after", "NaN".parse().unwrap());
+        assert_eq!(retry_after(&h), None);
+        h.insert("retry-after-ms", "inf".parse().unwrap());
+        assert_eq!(retry_after(&h), None);
+        h.insert("retry-after", "2".parse().unwrap());
+        assert_eq!(retry_after(&h), Some(Duration::from_secs(2)));
+        h.insert("retry-after-ms", "1500".parse().unwrap());
+        assert_eq!(retry_after(&h), Some(Duration::from_millis(1500)));
+    }
 
     fn run(kind: Kind, stream: &str) -> (Vec<Value>, Value) {
         let mut acc = Accumulator::new(kind);
@@ -1005,6 +1167,77 @@ mod tests {
         assert_eq!(m[3]["tool_call_id"], "c1");
         assert_eq!(b["tools"][0]["function"]["name"], "lookup");
         assert_eq!(b["tool_choice"], "auto");
+    }
+
+    #[test]
+    fn request_body_edge_cases() {
+        let mut r = sample_request();
+        r["max_tokens"] = Value::Null;
+        r["extra"] = json!({"stream": false, "stream_options": null, "top_k": 3});
+        r["messages"][1]["content"][1]["input"] = Value::Null; // input_error call
+        let a = anthropic_body(&r).unwrap();
+        assert_eq!(a["max_tokens"], 4096);
+        assert_eq!(a["stream"], true);
+        assert_eq!(a["top_k"], 3);
+        assert_eq!(a["messages"][1]["content"][1]["input"], json!({}));
+        let o = openai_body(&r).unwrap();
+        assert_eq!(o["stream"], true);
+        assert!(o.get("stream_options").is_none());
+        assert!(o.get("max_tokens").is_none());
+        assert_eq!(
+            o["messages"][2]["tool_calls"][0]["function"]["arguments"],
+            "{}"
+        );
+        // The default is still sent.
+        assert!(openai_body(&sample_request()).unwrap()["stream_options"].is_object());
+    }
+
+    #[test]
+    fn openai_null_error_and_missing_index() {
+        let s = concat!(
+            "data: {\"id\":\"c\",\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[",
+            "{\"id\":\"a\",\"function\":{\"name\":\"t1\",\"arguments\":\"{\\\"x\\\":1}\"}},",
+            "{\"id\":\"b\",\"function\":{\"name\":\"t2\",\"arguments\":\"{\\\"y\\\"\"}}]}}]}\n\n",
+            "data: {\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"function\":{\"arguments\":\":2}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (_, msg) = run(Kind::OpenAI, s);
+        let c = msg["content"].as_array().unwrap();
+        assert_eq!(c.len(), 2, "{msg}");
+        assert_eq!(c[0]["name"], "t1");
+        assert_eq!(c[0]["input"]["x"], 1);
+        assert_eq!(c[1]["name"], "t2");
+        assert_eq!(c[1]["input"]["y"], 2);
+    }
+
+    #[test]
+    fn anthropic_initial_text_and_input_are_kept() {
+        let s = concat!(
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Hello\"}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t\",\"name\":\"n\",\"input\":{\"a\":1}}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        );
+        let (events, msg) = run(Kind::Anthropic, s);
+        assert_eq!(events[0]["text"], "Hello");
+        assert_eq!(msg["content"][0]["text"], "Hello");
+        assert_eq!(msg["content"][1]["input"]["a"], 1);
+    }
+
+    #[tokio::test]
+    async fn builder_errors_are_not_retried() {
+        let p = Provider::new(
+            Kind::OpenAI,
+            String::new(),
+            Some("not a url".into()),
+            Duration::from_secs(5),
+            5,
+            vec![],
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let e = p.run(&sample_request(), None).await.unwrap_err();
+        assert!(!e.retryable, "{}", e.message);
+        assert!(started.elapsed() < Duration::from_millis(400));
     }
 
     #[test]

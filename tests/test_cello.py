@@ -2730,6 +2730,11 @@ async def test_graphql_engine_error_handling():
     result = await gql.execute("{ failing }")
     assert "errors" in result
     assert len(result["errors"]) == 1
+    # Review fix H42 (deliberate change): an unexpected resolver exception is
+    # reported generically unless the engine runs with debug=True.
+    assert result["errors"][0]["message"] == "Internal server error"
+    gql.debug = True
+    result = await gql.execute("{ failing }")
     assert "Something broke" in result["errors"][0]["message"]
 
 

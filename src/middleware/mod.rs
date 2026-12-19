@@ -216,7 +216,18 @@ pub const EARLY_RESPONSE_KEY: &str = "__cello_early_response";
 /// skip `/healthz`, allowing an auth bypass.
 #[inline]
 pub(super) fn path_matches_skip(path: &str, pattern: &str) -> bool {
-    path == pattern || path.starts_with(&format!("{}/", pattern))
+    // A trailing slash on the pattern means the same subtree (`/api/` ==
+    // `/api`). The bare root `/` matches only `/` itself: treating it as
+    // "everything" would silently disable e.g. auth for the whole app when a
+    // user meant to make the home page public (fail closed).
+    let pattern = pattern.trim_end_matches('/');
+    if pattern.is_empty() {
+        return path == "/";
+    }
+    match path.strip_prefix(pattern) {
+        Some(rest) => rest.is_empty() || rest.starts_with('/'),
+        None => false,
+    }
 }
 
 impl std::fmt::Display for MiddlewareError {
@@ -752,12 +763,19 @@ impl CompressionMiddleware {
             return false;
         }
 
-        // Check if content type is compressible
-        if let Some(content_type) = response.headers.get("Content-Type") {
+        // Check if content type is compressible (media types are
+        // case-insensitive).
+        if let Some(content_type) = response.header("Content-Type") {
+            let media = content_type
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
             return self
                 .content_types
                 .iter()
-                .any(|ct| content_type.starts_with(ct));
+                .any(|ct| media.starts_with(&ct.to_ascii_lowercase()));
         }
 
         false
@@ -776,8 +794,11 @@ impl Middleware for CompressionMiddleware {
             .headers
             .get("accept-encoding")
             .is_some_and(|v| accepts_gzip(v));
-        // Never double-encode (a compressed cache HIT, a precompressed file).
+        // Never double-encode (a compressed cache HIT, a precompressed file),
+        // and never give a body to a response that has none on the wire.
         if accepts
+            && !request.method.eq_ignore_ascii_case("HEAD")
+            && !matches!(response.status, 100..=199 | 204 | 304)
             && response.header("Content-Encoding").is_none()
             && self.should_compress(response)
         {
@@ -787,6 +808,7 @@ impl Middleware for CompressionMiddleware {
                 response.remove_header("Content-Length");
                 response.set_header("Content-Encoding", "gzip");
                 add_vary(response, "Accept-Encoding");
+                weaken_etag(response);
             }
         }
         Ok(MiddlewareAction::Continue)
@@ -846,6 +868,74 @@ pub(crate) fn add_vary(response: &mut Response, token: &str) {
     };
     response.remove_header("Vary");
     response.set_header("Vary", &merged);
+}
+
+/// A strong ETag names exact bytes; after re-encoding the body it must become
+/// weak (`W/"..."`) so it is not confused with the identity representation.
+pub(crate) fn weaken_etag(response: &mut Response) {
+    if let Some(tag) = response.header("ETag") {
+        if !tag.starts_with("W/") {
+            let weak = format!("W/{tag}");
+            response.remove_header("ETag");
+            response.set_header("ETag", &weak);
+        }
+    }
+}
+
+/// Whether an `If-None-Match` value matches `etag` (weak comparison, as
+/// RFC 9110 requires for If-None-Match): `*`, or any listed tag with the
+/// `W/` prefix ignored.
+pub(crate) fn if_none_match_matches(header: &str, etag: &str) -> bool {
+    let opaque = |t: &str| -> String { t.trim().trim_start_matches("W/").to_string() };
+    let ours = opaque(etag);
+    header.split(',').any(|t| {
+        let t = t.trim();
+        t == "*" || (!t.is_empty() && opaque(t) == ours)
+    })
+}
+
+/// Whether the file (last modified `modified`) is unchanged since the
+/// `If-Modified-Since` date. Unparseable dates mean "modified".
+pub(crate) fn not_modified_since(ims: &str, modified: std::time::SystemTime) -> bool {
+    let Ok(since) = chrono::DateTime::parse_from_rfc2822(ims.trim()) else {
+        return false;
+    };
+    let modified = chrono::DateTime::<chrono::Utc>::from(modified).timestamp();
+    modified <= since.timestamp()
+}
+
+/// `not_modified_since` for a stored `Last-Modified` string.
+pub(crate) fn not_modified_since_str(ims: &str, last_modified: &str) -> bool {
+    match chrono::DateTime::parse_from_rfc2822(last_modified.trim()) {
+        Ok(lm) => {
+            let t = std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(lm.timestamp().max(0) as u64);
+            not_modified_since(ims, t)
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether a (lower-cased) media type is one of the usual compressible text
+/// types. Already-compressed formats (images, archives, fonts) gain nothing.
+pub(crate) fn is_compressible_type(content_type: &str) -> bool {
+    let media = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    media.starts_with("text/")
+        || media.ends_with("+json")
+        || media.ends_with("+xml")
+        || matches!(
+            media.as_str(),
+            "application/json"
+                | "application/javascript"
+                | "application/xml"
+                | "application/x-www-form-urlencoded"
+                | "image/svg+xml"
+        )
 }
 
 /// Compress bytes using gzip.
@@ -966,5 +1056,47 @@ mod tests {
         assert!(!path_matches_skip("/healthz", "/health"));
         assert!(!path_matches_skip("/api-internal", "/api"));
         assert!(!path_matches_skip("/", "/health"));
+    }
+
+    #[test]
+    fn test_path_matches_skip_trailing_slash() {
+        assert!(path_matches_skip("/api/x", "/api/"));
+        assert!(path_matches_skip("/api", "/api/"));
+        assert!(!path_matches_skip("/apix", "/api/"));
+        assert!(path_matches_skip("/", "/"));
+        assert!(!path_matches_skip("/anything", "/"));
+        assert!(path_matches_skip("/api/", "/api"));
+    }
+
+    #[test]
+    fn test_compression_case_head_status_etag() {
+        let mw = CompressionMiddleware::new().min_size(0);
+        let mut req = Request::new("GET", "/");
+        req.headers
+            .insert("accept-encoding".to_string(), "gzip".to_string());
+
+        // Upper-case media type still compresses; strong ETag is weakened.
+        let mut resp = Response::new(200);
+        resp.set_header("content-type", "Application/JSON; charset=utf-8");
+        resp.set_header("ETag", "\"abc\"");
+        resp.set_body(b"{\"a\":1}".to_vec());
+        mw.after(&req, &mut resp).unwrap();
+        assert_eq!(resp.header("Content-Encoding"), Some("gzip"));
+        assert_eq!(resp.header("ETag"), Some("W/\"abc\""));
+
+        // 204/304 and HEAD are never compressed, even with min_size 0.
+        for status in [204u16, 304] {
+            let mut r = Response::new(status);
+            r.set_header("Content-Type", "text/plain");
+            mw.after(&req, &mut r).unwrap();
+            assert!(r.header("Content-Encoding").is_none());
+        }
+        let mut head = Request::new("HEAD", "/");
+        head.headers
+            .insert("accept-encoding".to_string(), "gzip".to_string());
+        let mut r = Response::new(200);
+        r.set_header("Content-Type", "text/plain");
+        mw.after(&head, &mut r).unwrap();
+        assert!(r.header("Content-Encoding").is_none());
     }
 }

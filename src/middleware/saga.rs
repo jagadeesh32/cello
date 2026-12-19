@@ -438,10 +438,14 @@ impl SagaOrchestrator {
         let step_names: Vec<String> = saga.steps.iter().map(|s| s.name.clone()).collect();
         let mut execution = SagaExecution::new(&execution_id, saga_name, &step_names);
         execution.status = SagaStatus::Running;
+        drop(sagas);
 
-        self.executions
-            .write()
-            .insert(execution_id.clone(), execution);
+        let mut executions = self.executions.write();
+        // Finished executions are kept for inspection, but not forever: past
+        // `MAX_FINISHED_EXECUTIONS`, the oldest finished ones are dropped.
+        prune_finished(&mut executions);
+        executions.insert(execution_id.clone(), execution);
+        drop(executions);
 
         self.metrics.record_execution_started();
 
@@ -478,11 +482,13 @@ impl SagaOrchestrator {
             .get_mut(execution_id)
             .ok_or_else(|| SagaError::ExecutionNotFound(execution_id.to_string()))?;
 
+        ensure_running(execution)?;
         let step = execution
             .steps
             .iter_mut()
             .find(|s| s.name == step_name)
             .ok_or_else(|| SagaError::StepNotFound(step_name.to_string()))?;
+        ensure_step_open(step)?;
 
         step.status = StepStatus::Completed;
         step.result = result;
@@ -533,11 +539,13 @@ impl SagaOrchestrator {
             .get_mut(execution_id)
             .ok_or_else(|| SagaError::ExecutionNotFound(execution_id.to_string()))?;
 
+        ensure_running(execution)?;
         let step = execution
             .steps
             .iter_mut()
             .find(|s| s.name == step_name)
             .ok_or_else(|| SagaError::StepNotFound(step_name.to_string()))?;
+        ensure_step_open(step)?;
 
         step.status = StepStatus::Failed;
         step.error = Some(error.to_string());
@@ -622,6 +630,63 @@ impl Default for SagaOrchestrator {
     }
 }
 
+/// Most finished (completed / compensated / failed) executions kept.
+pub const MAX_FINISHED_EXECUTIONS: usize = 10_000;
+
+fn is_finished(status: &SagaStatus) -> bool {
+    matches!(
+        status,
+        SagaStatus::Completed | SagaStatus::Compensated | SagaStatus::Failed
+    )
+}
+
+/// Drop the oldest finished executions once more than
+/// `MAX_FINISHED_EXECUTIONS` are kept (running ones are never dropped).
+fn prune_finished(executions: &mut HashMap<String, SagaExecution>) {
+    let finished = executions
+        .values()
+        .filter(|e| is_finished(&e.status))
+        .count();
+    if finished < MAX_FINISHED_EXECUTIONS {
+        return;
+    }
+    // Remove a tenth at a time so pruning is amortised.
+    let drop_n = finished - MAX_FINISHED_EXECUTIONS + MAX_FINISHED_EXECUTIONS / 10;
+    let mut by_age: Vec<(u64, String)> = executions
+        .values()
+        .filter(|e| is_finished(&e.status))
+        .map(|e| (e.completed_at.unwrap_or(e.started_at), e.id.clone()))
+        .collect();
+    by_age.sort();
+    for (_, id) in by_age.into_iter().take(drop_n) {
+        executions.remove(&id);
+    }
+}
+
+/// Only a running saga accepts step results.
+fn ensure_running(execution: &SagaExecution) -> Result<(), SagaError> {
+    if execution.status == SagaStatus::Running {
+        Ok(())
+    } else {
+        Err(SagaError::InvalidState(format!(
+            "execution '{}' is {}",
+            execution.id, execution.status
+        )))
+    }
+}
+
+/// A step can be completed or failed once.
+fn ensure_step_open(step: &SagaStep) -> Result<(), SagaError> {
+    if matches!(step.status, StepStatus::Pending | StepStatus::Running) {
+        Ok(())
+    } else {
+        Err(SagaError::InvalidState(format!(
+            "step '{}' is already {}",
+            step.name, step.status
+        )))
+    }
+}
+
 // ============================================================================
 // Error Types
 // ============================================================================
@@ -641,6 +706,9 @@ pub enum SagaError {
     TimeoutError(String),
     /// Maximum retry attempts have been exhausted.
     MaxRetriesExceeded { step: String, attempts: u32 },
+    /// The execution or step is in a state that does not allow the
+    /// transition (e.g. completing a step of a finished saga).
+    InvalidState(String),
 }
 
 impl std::fmt::Display for SagaError {
@@ -661,6 +729,7 @@ impl std::fmt::Display for SagaError {
                     "Max retries exceeded for step '{step}' after {attempts} attempts"
                 )
             }
+            SagaError::InvalidState(msg) => write!(f, "Invalid saga state: {msg}"),
         }
     }
 }
@@ -949,6 +1018,49 @@ mod tests {
         assert_eq!(execution.steps[1].status, StepStatus::Failed);
         assert_eq!(execution.steps[2].status, StepStatus::Pending);
         assert_eq!(execution.status, SagaStatus::Compensated);
+    }
+
+    #[test]
+    fn finished_saga_rejects_further_steps() {
+        let orch = SagaOrchestrator::new();
+        let mut saga = SagaDefinition::new("S");
+        saga.add_step(SagaStepDef::new("a"));
+        saga.add_step(SagaStepDef::new("b"));
+        orch.register_saga(saga);
+        let id = orch.start_execution("S").unwrap();
+        orch.complete_step(&id, "a", None).unwrap();
+        // Completing the same step twice is refused.
+        assert!(orch.complete_step(&id, "a", None).is_err());
+        orch.fail_step(&id, "b", "boom").unwrap();
+        assert_eq!(
+            orch.get_execution(&id).unwrap().status,
+            SagaStatus::Compensated
+        );
+        // The saga is over: no more transitions (it used to flip back).
+        assert!(orch.complete_step(&id, "b", None).is_err());
+        assert!(orch.fail_step(&id, "a", "x").is_err());
+        assert_eq!(
+            orch.get_execution(&id).unwrap().status,
+            SagaStatus::Compensated
+        );
+    }
+
+    #[test]
+    fn finished_executions_are_bounded() {
+        let mut map = HashMap::new();
+        for i in 0..(MAX_FINISHED_EXECUTIONS + 5) {
+            let mut e = SagaExecution::new(&format!("e{i}"), "S", &[]);
+            e.status = SagaStatus::Completed;
+            e.completed_at = Some(i as u64);
+            map.insert(e.id.clone(), e);
+        }
+        let mut running = SagaExecution::new("live", "S", &[]);
+        running.status = SagaStatus::Running;
+        map.insert("live".into(), running);
+        prune_finished(&mut map);
+        assert!(map.len() < MAX_FINISHED_EXECUTIONS);
+        assert!(map.contains_key("live"));
+        assert!(!map.contains_key("e0"));
     }
 
     #[test]

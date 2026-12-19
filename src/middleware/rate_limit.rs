@@ -201,6 +201,25 @@ impl AdaptiveConfig {
     }
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// Unix time at which `tokens` more tokens will have been refilled (rounded
+/// up to whole seconds). Without refill the bucket never recovers: report a
+/// minute, as before.
+fn bucket_reset(tokens: f64, refill_rate: f64) -> u64 {
+    let wait = if refill_rate > 0.0 {
+        (tokens.max(0.0) / refill_rate).ceil()
+    } else {
+        60.0
+    };
+    unix_now().saturating_add(wait.min(u32::MAX as f64) as u64)
+}
+
 /// Token bucket state.
 struct TokenBucketState {
     tokens: f64,
@@ -263,11 +282,6 @@ impl RateLimitStore for TokenBucketStore {
         };
 
         let now = Instant::now();
-        let reset_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            + 60; // Reset in ~1 minute
 
         if bucket_config.refill_rate > 0.0 {
             let secs = (capacity as f64 / bucket_config.refill_rate).ceil() as u64;
@@ -294,14 +308,16 @@ impl RateLimitStore for TokenBucketStore {
             RateLimitState {
                 remaining: entry.tokens as u64,
                 limit: capacity,
-                reset: reset_time,
+                // When the bucket is full again.
+                reset: bucket_reset(capacity as f64 - entry.tokens, bucket_config.refill_rate),
                 exceeded: false,
             }
         } else {
             RateLimitState {
                 remaining: 0,
                 limit: capacity,
-                reset: reset_time,
+                // When the next token arrives (drives `Retry-After`).
+                reset: bucket_reset(1.0 - entry.tokens, bucket_config.refill_rate),
                 exceeded: true,
             }
         }
@@ -321,24 +337,24 @@ impl RateLimitStore for TokenBucketStore {
             }
         };
 
-        let reset_time = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            + 60;
-
         if let Some(entry) = self.buckets.get(key) {
+            let exceeded = entry.tokens < 1.0;
+            let missing = if exceeded {
+                1.0 - entry.tokens
+            } else {
+                bucket_config.capacity as f64 - entry.tokens
+            };
             RateLimitState {
                 remaining: entry.tokens as u64,
                 limit: bucket_config.capacity,
-                reset: reset_time,
-                exceeded: entry.tokens < 1.0,
+                reset: bucket_reset(missing, bucket_config.refill_rate),
+                exceeded,
             }
         } else {
             RateLimitState {
                 remaining: bucket_config.capacity,
                 limit: bucket_config.capacity,
-                reset: reset_time,
+                reset: unix_now(),
                 exceeded: false,
             }
         }
@@ -456,10 +472,13 @@ impl RateLimitStore for SlidingWindowStore {
             .unwrap_or_default()
             .as_secs();
 
-        let window_start = now.saturating_sub(window_config.window.as_secs());
-        let reset_time = now + window_config.window.as_secs();
+        // A request at second `ts` is inside the window while
+        // `now - ts < window`: keeping `ts == now - window` held each request
+        // for window + 1 seconds.
+        let window_secs = window_config.window.as_secs();
+        let window_start = now.saturating_sub(window_secs);
         self.window_secs
-            .store(window_config.window.as_secs().max(1), Ordering::Relaxed);
+            .store(window_secs.max(1), Ordering::Relaxed);
 
         let mut entry = self
             .windows
@@ -470,8 +489,13 @@ impl RateLimitStore for SlidingWindowStore {
             });
 
         // Remove old timestamps
-        entry.timestamps.retain(|&ts| ts >= window_start);
+        entry.timestamps.retain(|&ts| ts > window_start);
         entry.window_start = window_start;
+        // The oldest request leaves the window at `oldest + window`.
+        let reset_time = entry
+            .timestamps
+            .first()
+            .map_or(now + window_secs, |&oldest| oldest + window_secs);
 
         // Check if limit exceeded
         if entry.timestamps.len() as u64 >= window_config.max_requests {
@@ -518,7 +542,7 @@ impl RateLimitStore for SlidingWindowStore {
             let count = entry
                 .timestamps
                 .iter()
-                .filter(|&&ts| ts >= window_start)
+                .filter(|&&ts| ts > window_start)
                 .count() as u64;
 
             RateLimitState {
@@ -550,7 +574,7 @@ impl RateLimitStore for SlidingWindowStore {
         // Remove entries with nothing left inside the window.
         let horizon = now.saturating_sub(self.window_secs.load(Ordering::Relaxed));
         self.windows
-            .retain(|_, state| state.timestamps.iter().any(|&ts| ts >= horizon));
+            .retain(|_, state| state.timestamps.iter().any(|&ts| ts > horizon));
     }
 }
 
@@ -574,7 +598,8 @@ impl FixedWindowStore {
     pub fn new(window_seconds: u64) -> Self {
         Self {
             windows: DashMap::new(),
-            window_seconds,
+            // A zero-length window would divide by zero on every check.
+            window_seconds: window_seconds.max(1),
         }
     }
 
@@ -776,15 +801,20 @@ impl KeyExtractors {
     }
 
     /// Extract API key from header.
+    ///
+    /// The key is stored as a digest (the raw value is a credential and must
+    /// not sit in the limiter's memory); requests without a key are limited
+    /// per client IP instead of sharing one "unknown" bucket that a single
+    /// client could exhaust for everyone.
     pub fn api_key(header_name: &str) -> KeyExtractor {
         let header = header_name.to_lowercase();
-        Arc::new(move |request: &Request| {
-            request
-                .headers
-                .get(&header)
-                .cloned()
-                .unwrap_or_else(|| "unknown".to_string())
-        })
+        let ip = Self::client_ip();
+        Arc::new(
+            move |request: &Request| match request.headers.get(&header) {
+                Some(v) if !v.is_empty() => format!("key:{}", short_digest(v)),
+                _ => format!("ip:{}", ip(request)),
+            },
+        )
     }
 
     /// Combine multiple keys (e.g., IP + user ID).
@@ -1023,7 +1053,12 @@ impl Middleware for RateLimitMiddleware {
             }
         }
 
-        // Update health monitor if adaptive
+        // Update health monitor if adaptive. Early responses (our own 429s, auth
+        // rejections, cache HITs) say nothing about backend health; counting
+        // them as successes would dilute the error rate during an outage.
+        if request.context.contains_key(super::EARLY_RESPONSE_KEY) {
+            return Ok(MiddlewareAction::Continue);
+        }
         if let Some(ref health) = self.health {
             let is_error = response.status >= 500;
             health.record(is_error);
@@ -1044,6 +1079,62 @@ impl Middleware for RateLimitMiddleware {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fixed_window_zero_does_not_panic() {
+        let store = FixedWindowStore::new(0);
+        let cfg = RateLimitConfig::SlidingWindow(SlidingWindowConfig::per_second(1));
+        assert!(!store.check("k", &cfg).exceeded);
+        assert!(store.check("k", &cfg).exceeded);
+    }
+
+    #[test]
+    fn token_bucket_reset_follows_refill_rate() {
+        let store = TokenBucketStore::new();
+        // One token per 10 s.
+        let cfg = RateLimitConfig::TokenBucket(TokenBucketConfig::new(1, 0.1));
+        assert!(!store.check("k", &cfg).exceeded);
+        let st = store.check("k", &cfg);
+        assert!(st.exceeded);
+        let wait = st.reset - unix_now();
+        assert!((9..=10).contains(&wait), "{wait}");
+        // Fast refill: reset within a second, not 60.
+        let fast = RateLimitConfig::TokenBucket(TokenBucketConfig::new(1, 100.0));
+        store.check("f", &fast);
+        let st = store.check("f", &fast);
+        assert!(st.reset - unix_now() <= 1);
+    }
+
+    #[test]
+    fn sliding_window_holds_requests_for_window_only() {
+        let store = SlidingWindowStore::new();
+        let now = unix_now();
+        store.windows.insert(
+            "k".into(),
+            SlidingWindowState {
+                timestamps: vec![now - 60],
+                window_start: 0,
+            },
+        );
+        let cfg =
+            RateLimitConfig::SlidingWindow(SlidingWindowConfig::new(1, Duration::from_secs(60)));
+        // The request 60 s ago is outside a 60 s window.
+        assert!(!store.check("k", &cfg).exceeded);
+    }
+
+    #[test]
+    fn api_key_extractor_hashes_and_falls_back_to_ip() {
+        let ex = KeyExtractors::api_key("X-API-Key");
+        let mut r = Request::new("GET", "/");
+        r.headers.insert("x-api-key".into(), "secret-key".into());
+        let k = ex(&r);
+        assert!(!k.contains("secret-key"));
+        let mut a = Request::new("GET", "/");
+        a.remote_addr = Some("10.0.0.1".parse().unwrap());
+        let mut b = Request::new("GET", "/");
+        b.remote_addr = Some("10.0.0.2".parse().unwrap());
+        assert_ne!(ex(&a), ex(&b));
+    }
 
     #[test]
     fn test_token_bucket_config() {

@@ -36,6 +36,16 @@ impl Cidr {
                 .ok_or_else(|| format!("invalid prefix length in trusted proxy '{s}'"))?,
             None => max,
         };
+        // `contains` compares IPv4-mapped peers as IPv4, so an IPv4-mapped
+        // network (`::ffff:10.0.0.0/104`) is stored as the IPv4 one too.
+        if let IpAddr::V6(v6) = addr {
+            if let (Some(v4), true) = (v6.to_ipv4_mapped(), prefix >= 96) {
+                return Ok(Cidr {
+                    addr: IpAddr::V4(v4),
+                    prefix: prefix - 96,
+                });
+            }
+        }
         Ok(Cidr { addr, prefix })
     }
 
@@ -138,6 +148,16 @@ impl TrustedProxies {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mapped_ipv6_cidr_matches_ipv4_peer() {
+        let c = Cidr::parse("::ffff:10.0.0.1").unwrap();
+        assert!(c.contains(&"10.0.0.1".parse().unwrap()));
+        assert!(c.contains(&"::ffff:10.0.0.1".parse().unwrap()));
+        let n = Cidr::parse("::ffff:10.0.0.0/104").unwrap();
+        assert!(n.contains(&"10.9.9.9".parse().unwrap()));
+        assert!(!n.contains(&"11.0.0.1".parse().unwrap()));
+    }
 
     #[test]
     fn cidr_matching() {

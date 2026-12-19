@@ -368,7 +368,8 @@ pub trait FromSql: Sized {
 impl FromSql for i32 {
     fn from_sql(value: &SqlValue) -> Option<Self> {
         match value {
-            SqlValue::Int(v) => Some(*v as i32),
+            // Out of range is a mismatch, not a silently wrapped value.
+            SqlValue::Int(v) => i32::try_from(*v).ok(),
             _ => None,
         }
     }
@@ -413,9 +414,11 @@ impl FromSql for bool {
 
 impl<T: FromSql> FromSql for Option<T> {
     fn from_sql(value: &SqlValue) -> Option<Self> {
+        // NULL is `Some(None)`; a non-NULL value of the wrong type is a
+        // mismatch (`None`), not a NULL.
         match value {
             SqlValue::Null => Some(None),
-            v => Some(T::from_sql(v)),
+            v => T::from_sql(v).map(Some),
         }
     }
 }
@@ -603,6 +606,18 @@ impl Transaction for MockTransaction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn from_sql_mismatch_and_range() {
+        let row = Row::new()
+            .with_column("big", SqlValue::Int(i64::from(i32::MAX) + 1))
+            .with_column("txt", SqlValue::Text("x".into()))
+            .with_column("nul", SqlValue::Null);
+        assert_eq!(row.get::<i32>("big"), None);
+        assert_eq!(row.get::<i64>("big"), Some(i64::from(i32::MAX) + 1));
+        assert_eq!(row.get::<Option<i64>>("txt"), None, "mismatch is not NULL");
+        assert_eq!(row.get::<Option<i64>>("nul"), Some(None));
+    }
 
     #[test]
     fn test_config_builder() {

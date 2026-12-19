@@ -91,9 +91,19 @@ impl SseEvent {
             result.push_str(&format!("retry: {retry}\n"));
         }
 
-        // Data can be multi-line, each line prefixed with "data: "
-        for line in self.data.lines() {
-            result.push_str(&format!("data: {line}\n"));
+        // Data can be multi-line, each line prefixed with "data: ". EventSource
+        // ends a line at \r\n, \n *or a bare \r*; `str::lines` keeps a bare
+        // \r inside the line, which would let data inject `event:`/`id:` fields.
+        // An event with no data (but an id/event/retry) still gets one empty
+        // `data:` line so the browser dispatches it; a fully empty event (the
+        // keep-alive) stays a lone blank line.
+        let has_fields = self.id.is_some() || self.event.is_some() || self.retry.is_some();
+        if !self.data.is_empty() || has_fields {
+            for line in sse_data_lines(&self.data) {
+                result.push_str("data: ");
+                result.push_str(line);
+                result.push('\n');
+            }
         }
 
         // Empty line to end the event
@@ -168,6 +178,27 @@ impl SseStream {
         let events: Vec<_> = self.events.into_iter().map(|e| Ok(e.to_bytes())).collect();
         stream::iter(events)
     }
+}
+
+/// Split SSE data on every line terminator EventSource recognises
+/// (`\r\n`, `\n`, bare `\r`). Empty data yields one empty line.
+pub(crate) fn sse_data_lines(data: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = data;
+    loop {
+        match rest.find(['\r', '\n']) {
+            Some(i) => {
+                out.push(&rest[..i]);
+                let skip = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
+                rest = &rest[i + skip..];
+            }
+            None => {
+                out.push(rest);
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Keep-alive event for SSE connections.
@@ -259,6 +290,18 @@ mod tests {
             sse_str.lines().filter(|l| l.starts_with("data:")).count(),
             1
         );
+    }
+
+    #[test]
+    fn test_sse_bare_cr_in_data_cannot_inject() {
+        let sse_str = SseEvent::from_data("ok\r\revent: admin\rdata: forged").to_sse_string();
+        assert_eq!(
+            sse_str,
+            "data: ok\ndata: \ndata: event: admin\ndata: data: forged\n\n"
+        );
+        assert_eq!(sse_keepalive().to_sse_string(), "\n");
+        let empty = SseEvent::new("", Some("ping"), None, None).to_sse_string();
+        assert_eq!(empty, "event: ping\ndata: \n\n");
     }
 
     #[test]

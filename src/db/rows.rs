@@ -196,8 +196,14 @@ pub fn rows_to_json(rows: &[Row], spec: Option<&ModelSpec>) -> Result<Vec<u8>, R
     let mut out = Vec::with_capacity(256);
     out.push(b'[');
     write_row(first, &plan, &mut out)?;
-    // Size the buffer once from the first row instead of growing it.
-    out.reserve((out.len() + 8) * (rows.len() - 1) + 1);
+    // Size the buffer from the first row instead of growing it — capped, so
+    // one unusually large first row cannot ask for (rows × its size) bytes
+    // up front; past the cap the Vec grows as usual.
+    const MAX_PREALLOC: usize = 16 * 1024 * 1024;
+    let estimate = (out.len().saturating_add(8))
+        .saturating_mul(rows.len() - 1)
+        .saturating_add(1);
+    out.reserve(estimate.min(MAX_PREALLOC));
     for row in &rows[1..] {
         out.push(b',');
         write_row(row, &plan, &mut out)?;

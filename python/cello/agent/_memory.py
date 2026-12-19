@@ -37,7 +37,6 @@ class InMemoryStore(MemoryStore):
     def __init__(self, max_threads: int = 10_000):
         self.max_threads = max_threads
         self._data: "OrderedDict[str, str]" = OrderedDict()
-        self._lock = asyncio.Lock()
 
     async def load(self, thread_id: str) -> Optional[dict]:
         raw = self._data.get(thread_id)
@@ -93,19 +92,34 @@ class PostgresStore(MemoryStore):
     first use."""
 
     def __init__(self, database: Any, table: str = "cello_agent_threads"):
-        if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]{0,62}$", table):
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,62}", table):
             raise ValueError(f"invalid table name {table!r}")
         self.database = database
         self.table = table
         self._ready = False
+        self._lock: Optional[asyncio.Lock] = None
 
     async def _ensure(self) -> None:
-        if not self._ready:
-            await self.database.execute(
-                f'CREATE TABLE IF NOT EXISTS "{self.table}" ('
-                "thread_id TEXT PRIMARY KEY, data TEXT NOT NULL, "
-                "updated_at TIMESTAMPTZ NOT NULL DEFAULT now())"
-            )
+        if self._ready:
+            return
+        if self._lock is None:
+            self._lock = asyncio.Lock()
+        async with self._lock:
+            if self._ready:
+                return
+            try:
+                await self.database.execute(
+                    f'CREATE TABLE IF NOT EXISTS "{self.table}" ('
+                    "thread_id TEXT PRIMARY KEY, data TEXT NOT NULL, "
+                    "updated_at TIMESTAMPTZ NOT NULL DEFAULT now())"
+                )
+            except Exception:
+                # Two processes racing on CREATE TABLE IF NOT EXISTS can fail
+                # with a unique violation on the type name; fine if the table
+                # exists now.
+                exists = await self.database.fetchval("SELECT to_regclass($1) IS NOT NULL", f'"{self.table}"')
+                if not exists:
+                    raise
             self._ready = True
 
     async def load(self, thread_id: str) -> Optional[dict]:
@@ -152,16 +166,18 @@ def trim_history(messages: list, max_tokens: Optional[int] = None, max_messages:
     starts = [i for i, m in enumerate(messages) if _starts_turn(m)]
     if not starts:
         return messages
-
-    def fits(i: int) -> bool:
-        rest = messages[i:]
-        if max_messages is not None and len(rest) > max_messages:
-            return False
-        if max_tokens is not None and sum(_approx_tokens(m) for m in rest) > max_tokens:
-            return False
-        return True
+    n = len(messages)
+    # Size of messages[i:] for every i, computed once (was O(n^2) per call).
+    suffix = None
+    if max_tokens is not None:
+        suffix = [0] * (n + 1)
+        for i in range(n - 1, -1, -1):
+            suffix[i] = suffix[i + 1] + _approx_tokens(messages[i])
 
     for i in starts:
-        if fits(i):
-            return messages[i:]
+        if max_messages is not None and n - i > max_messages:
+            continue
+        if suffix is not None and suffix[i] > max_tokens:
+            continue
+        return messages[i:]
     return messages[starts[-1]:]

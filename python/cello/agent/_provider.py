@@ -29,6 +29,13 @@ def _wrap(err: AgentProviderError) -> ProviderError:
     return ProviderError(str(args[0]), args[1], bool(args[2]))
 
 
+_KIND_ALIASES = {
+    "claude": "anthropic",
+    "openai-compatible": "openai",
+    "openai_compatible": "openai",
+}
+
+
 class Provider:
     """An LLM API endpoint.
 
@@ -46,9 +53,9 @@ class Provider:
         max_retries: int = 2,
         headers: Optional[dict] = None,
     ):
-        kind = kind.lower()
-        if kind in ("claude",):
-            kind = "anthropic"
+        # Aliases resolve to the wire protocol, so "openai-compatible" gets
+        # the same checks (e.g. the required model) as "openai".
+        kind = _KIND_ALIASES.get(kind.lower().strip(), kind.lower().strip())
         if api_key is None:
             env = "ANTHROPIC_API_KEY" if kind == "anthropic" else "OPENAI_API_KEY"
             api_key = os.environ.get(env, "")

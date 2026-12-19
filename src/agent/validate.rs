@@ -8,20 +8,86 @@
 //! `const`, `properties`, `required`, `additionalProperties`, `items`,
 //! `minItems`/`maxItems`, `minLength`/`maxLength`, `pattern`,
 //! `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`, `anyOf`,
-//! `oneOf`, `allOf`, and local `$ref` (`#/$defs/..`, `#/definitions/..`).
+//! `oneOf`, `allOf`, and local `$ref` (`#/$defs/..`, `#/definitions/..`;
+//! percent-encoded fragments are decoded).
 //! Unknown keywords are ignored, as JSON Schema requires.
 
-use serde_json::{Map, Value};
+use std::collections::HashMap;
+
+use regex::Regex;
+use serde_json::{Map, Number, Value};
 
 const MAX_DEPTH: usize = 64;
 const MAX_ERRORS: usize = 20;
+/// Compiled-program size limit for one `pattern` (a hostile or careless
+/// schema must not make the validator allocate without bound).
+const REGEX_SIZE_LIMIT: usize = 1 << 20;
 
-/// Validate `value` against `schema`. Returns human-readable errors (empty
-/// when valid), each prefixed with the JSON path of the offending value.
+/// A schema with its `pattern`s compiled once, up front.
+///
+/// Compiling on every validation made each tool call pay for every regex in
+/// the schema; a `Validator` is built when the tool is declared.
+pub struct Validator {
+    schema: Value,
+    /// pattern source → compiled regex (`None`: unsupported or too large;
+    /// such a pattern fails closed).
+    patterns: HashMap<String, Option<Regex>>,
+}
+
+impl Validator {
+    pub fn new(schema: Value) -> Self {
+        let mut patterns = HashMap::new();
+        collect_patterns(&schema, &mut patterns, 0);
+        Validator { schema, patterns }
+    }
+
+    pub fn schema(&self) -> &Value {
+        &self.schema
+    }
+
+    /// Validate `value`. Returns human-readable errors (empty when valid),
+    /// each prefixed with the JSON path of the offending value.
+    pub fn validate(&self, value: &Value) -> Vec<String> {
+        let mut errors = Vec::new();
+        self.check(&self.schema, value, "$", 0, &mut errors);
+        errors
+    }
+}
+
+fn collect_patterns(schema: &Value, out: &mut HashMap<String, Option<Regex>>, depth: usize) {
+    if depth > 256 {
+        return;
+    }
+    match schema {
+        Value::Object(m) => {
+            for (k, v) in m {
+                match (k.as_str(), v) {
+                    ("pattern", Value::String(p)) => {
+                        out.entry(p.clone()).or_insert_with(|| {
+                            regex::RegexBuilder::new(p)
+                                .size_limit(REGEX_SIZE_LIMIT)
+                                .dfa_size_limit(REGEX_SIZE_LIMIT)
+                                .build()
+                                .ok()
+                        });
+                    }
+                    _ => collect_patterns(v, out, depth + 1),
+                }
+            }
+        }
+        Value::Array(a) => {
+            for v in a {
+                collect_patterns(v, out, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Validate `value` against `schema` (compiles the schema each call; use a
+/// [`Validator`] for repeated validation).
 pub fn validate(schema: &Value, value: &Value) -> Vec<String> {
-    let mut errors = Vec::new();
-    check(schema, schema, value, "$", 0, &mut errors);
-    errors
+    Validator::new(schema.clone()).validate(value)
 }
 
 fn push(errors: &mut Vec<String>, path: &str, msg: String) {
@@ -30,9 +96,31 @@ fn push(errors: &mut Vec<String>, path: &str, msg: String) {
     }
 }
 
+fn full(errors: &[String]) -> bool {
+    errors.len() >= MAX_ERRORS
+}
+
+/// Decode `%XX` escapes in a URI fragment (`#/$defs/My%20Model`).
+fn percent_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
 fn resolve<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
-    let pointer = reference.strip_prefix('#')?;
-    root.pointer(pointer)
+    let fragment = reference.strip_prefix('#')?;
+    root.pointer(&percent_decode(fragment)?)
 }
 
 fn type_name(v: &Value) -> &'static str {
@@ -47,6 +135,23 @@ fn type_name(v: &Value) -> &'static str {
     }
 }
 
+/// JSON Schema counts `3.0` as an integer. Floats are accepted only when
+/// they are whole and within the i64/u64 range a tool can receive exactly
+/// (`1e25` is not).
+fn is_integer(n: &Number) -> bool {
+    if n.is_i64() || n.is_u64() {
+        return true;
+    }
+    match n.as_f64() {
+        Some(f) => {
+            f.is_finite()
+                && f.fract() == 0.0
+                && (-9.223_372_036_854_776e18..1.844_674_407_370_955_2e19).contains(&f)
+        }
+        None => false,
+    }
+}
+
 fn matches_type(expected: &str, v: &Value) -> bool {
     match expected {
         "null" => v.is_null(),
@@ -55,99 +160,236 @@ fn matches_type(expected: &str, v: &Value) -> bool {
         "array" => v.is_array(),
         "object" => v.is_object(),
         "number" => v.is_number(),
-        "integer" => match v {
-            Value::Number(n) => {
-                n.is_i64() || n.is_u64() || n.as_f64().map(|f| f.fract() == 0.0).unwrap_or(false)
-            }
-            _ => false,
-        },
+        "integer" => matches!(v, Value::Number(n) if is_integer(n)),
         _ => true,
     }
 }
 
-fn check(
-    root: &Value,
-    schema: &Value,
-    value: &Value,
-    path: &str,
-    depth: usize,
-    errors: &mut Vec<String>,
-) {
-    if depth > MAX_DEPTH {
-        push(errors, path, "schema nesting too deep".into());
-        return;
+/// Equality as JSON Schema defines it for `enum`/`const`: numbers compare by
+/// value (`1.0` equals `1`), containers element-wise.
+fn json_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => {
+            if let (Some(x), Some(y)) = (x.as_i64(), y.as_i64()) {
+                return x == y;
+            }
+            if let (Some(x), Some(y)) = (x.as_u64(), y.as_u64()) {
+                return x == y;
+            }
+            match (x.as_f64(), y.as_f64()) {
+                (Some(x), Some(y)) => x == y,
+                _ => false,
+            }
+        }
+        (Value::Array(x), Value::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(a, b)| json_eq(a, b))
+        }
+        (Value::Object(x), Value::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .all(|(k, v)| y.get(k).map(|w| json_eq(v, w)).unwrap_or(false))
+        }
+        _ => a == b,
     }
-    let s = match schema {
-        Value::Object(m) => m,
-        Value::Bool(false) => {
-            push(errors, path, "no value is allowed here".into());
+}
+
+impl Validator {
+    fn check(
+        &self,
+        schema: &Value,
+        value: &Value,
+        path: &str,
+        depth: usize,
+        errors: &mut Vec<String>,
+    ) {
+        if full(errors) {
             return;
         }
-        _ => return,
-    };
-
-    if let Some(Value::String(r)) = s.get("$ref") {
-        match resolve(root, r) {
-            Some(target) => check(root, target, value, path, depth + 1, errors),
-            None => push(errors, path, format!("unresolvable $ref {r}")),
+        if depth > MAX_DEPTH {
+            push(errors, path, "schema nesting too deep".into());
+            return;
         }
-    }
-
-    if let Some(t) = s.get("type") {
-        let ok = match t {
-            Value::String(t) => matches_type(t, value),
-            Value::Array(ts) => ts
-                .iter()
-                .any(|t| t.as_str().map(|t| matches_type(t, value)).unwrap_or(false)),
-            _ => true,
+        let s = match schema {
+            Value::Object(m) => m,
+            Value::Bool(false) => {
+                push(errors, path, "no value is allowed here".into());
+                return;
+            }
+            _ => return,
         };
-        if !ok {
-            push(
-                errors,
-                path,
-                format!("expected {}, got {}", type_label(t), type_name(value)),
-            );
-            return;
-        }
-    }
 
-    if let Some(Value::Array(options)) = s.get("enum") {
-        if !options.iter().any(|o| o == value) {
-            let shown: Vec<String> = options.iter().take(10).map(|o| o.to_string()).collect();
-            push(errors, path, format!("must be one of {}", shown.join(", ")));
+        if let Some(Value::String(r)) = s.get("$ref") {
+            match resolve(&self.schema, r) {
+                Some(target) => self.check(target, value, path, depth + 1, errors),
+                None => push(errors, path, format!("unresolvable $ref {r}")),
+            }
         }
-    }
-    if let Some(c) = s.get("const") {
-        if c != value {
-            push(errors, path, format!("must be {c}"));
-        }
-    }
 
-    match value {
-        Value::Object(obj) => check_object(root, s, obj, path, depth, errors),
-        Value::Array(items) => check_array(root, s, items, path, depth, errors),
-        Value::String(text) => check_string(s, text, path, errors),
-        Value::Number(n) => check_number(s, n.as_f64().unwrap_or(0.0), path, errors),
-        _ => {}
-    }
-
-    if let Some(Value::Array(all)) = s.get("allOf") {
-        for sub in all {
-            check(root, sub, value, path, depth + 1, errors);
+        if let Some(t) = s.get("type") {
+            let ok = match t {
+                Value::String(t) => matches_type(t, value),
+                Value::Array(ts) => ts
+                    .iter()
+                    .any(|t| t.as_str().map(|t| matches_type(t, value)).unwrap_or(false)),
+                _ => true,
+            };
+            if !ok {
+                push(
+                    errors,
+                    path,
+                    format!("expected {}, got {}", type_label(t), type_name(value)),
+                );
+                return;
+            }
         }
-    }
-    for (key, exactly_one) in [("anyOf", false), ("oneOf", true)] {
-        if let Some(Value::Array(subs)) = s.get(key) {
-            let passing = subs
-                .iter()
-                .filter(|sub| {
+
+        if let Some(Value::Array(options)) = s.get("enum") {
+            if !options.iter().any(|o| json_eq(o, value)) {
+                let shown: Vec<String> = options.iter().take(10).map(|o| o.to_string()).collect();
+                push(errors, path, format!("must be one of {}", shown.join(", ")));
+            }
+        }
+        if let Some(c) = s.get("const") {
+            if !json_eq(c, value) {
+                push(errors, path, format!("must be {c}"));
+            }
+        }
+
+        match value {
+            Value::Object(obj) => self.check_object(s, obj, path, depth, errors),
+            Value::Array(items) => self.check_array(s, items, path, depth, errors),
+            Value::String(text) => self.check_string(s, text, path, errors),
+            Value::Number(n) => check_number(s, n.as_f64().unwrap_or(0.0), path, errors),
+            _ => {}
+        }
+
+        if let Some(Value::Array(all)) = s.get("allOf") {
+            for sub in all {
+                self.check(sub, value, path, depth + 1, errors);
+            }
+        }
+        for (key, exactly_one) in [("anyOf", false), ("oneOf", true)] {
+            if let Some(Value::Array(subs)) = s.get(key) {
+                let mut passing = 0;
+                for sub in subs {
                     let mut e = Vec::new();
-                    check(root, sub, value, path, depth + 1, &mut e);
-                    e.is_empty()
-                })
-                .count();
-            if passing == 0 || (exactly_one && passing > 1) {
-                push(errors, path, format!("does not match {key}"));
+                    self.check(sub, value, path, depth + 1, &mut e);
+                    if e.is_empty() {
+                        passing += 1;
+                        // anyOf needs one; oneOf can stop at the second.
+                        if !exactly_one || passing > 1 {
+                            break;
+                        }
+                    }
+                }
+                if passing == 0 || (exactly_one && passing > 1) {
+                    push(errors, path, format!("does not match {key}"));
+                }
+            }
+        }
+    }
+
+    fn check_object(
+        &self,
+        s: &Map<String, Value>,
+        obj: &Map<String, Value>,
+        path: &str,
+        depth: usize,
+        errors: &mut Vec<String>,
+    ) {
+        if let Some(Value::Array(required)) = s.get("required") {
+            for r in required.iter().filter_map(|r| r.as_str()) {
+                if !obj.contains_key(r) {
+                    push(errors, path, format!("missing required field '{r}'"));
+                }
+            }
+        }
+        let props = s.get("properties").and_then(|p| p.as_object());
+        for (k, v) in obj {
+            if full(errors) {
+                return;
+            }
+            let child = format!("{path}.{k}");
+            match props.and_then(|p| p.get(k)) {
+                Some(sub) => self.check(sub, v, &child, depth + 1, errors),
+                None => match s.get("additionalProperties") {
+                    Some(Value::Bool(false)) => {
+                        push(errors, path, format!("unexpected field '{k}'"))
+                    }
+                    Some(sub @ Value::Object(_)) => self.check(sub, v, &child, depth + 1, errors),
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    fn check_array(
+        &self,
+        s: &Map<String, Value>,
+        items: &[Value],
+        path: &str,
+        depth: usize,
+        errors: &mut Vec<String>,
+    ) {
+        if let Some(min) = s.get("minItems").and_then(|v| v.as_u64()) {
+            if (items.len() as u64) < min {
+                push(errors, path, format!("needs at least {min} items"));
+            }
+        }
+        if let Some(max) = s.get("maxItems").and_then(|v| v.as_u64()) {
+            if (items.len() as u64) > max {
+                push(errors, path, format!("allows at most {max} items"));
+            }
+        }
+        if let Some(item_schema) = s.get("items") {
+            for (i, item) in items.iter().enumerate() {
+                if full(errors) {
+                    return;
+                }
+                self.check(
+                    item_schema,
+                    item,
+                    &format!("{path}[{i}]"),
+                    depth + 1,
+                    errors,
+                );
+            }
+        }
+    }
+
+    fn check_string(
+        &self,
+        s: &Map<String, Value>,
+        text: &str,
+        path: &str,
+        errors: &mut Vec<String>,
+    ) {
+        let len = text.chars().count() as u64;
+        if let Some(min) = s.get("minLength").and_then(|v| v.as_u64()) {
+            if len < min {
+                push(errors, path, format!("must be at least {min} characters"));
+            }
+        }
+        if let Some(max) = s.get("maxLength").and_then(|v| v.as_u64()) {
+            if len > max {
+                push(errors, path, format!("must be at most {max} characters"));
+            }
+        }
+        if let Some(Value::String(p)) = s.get("pattern") {
+            match self.patterns.get(p) {
+                Some(Some(re)) => {
+                    if !re.is_match(text) {
+                        push(errors, path, format!("must match pattern {p}"))
+                    }
+                }
+                // Fail closed: an unsupported pattern (lookaround,
+                // backreference) or one over the size limit used to accept
+                // every value without checking it.
+                _ => push(
+                    errors,
+                    path,
+                    format!("pattern {p} is not supported by the validator"),
+                ),
             }
         }
     }
@@ -162,87 +404,6 @@ fn type_label(t: &Value) -> String {
             .collect::<Vec<_>>()
             .join(" or "),
         _ => "valid type".into(),
-    }
-}
-
-fn check_object(
-    root: &Value,
-    s: &Map<String, Value>,
-    obj: &Map<String, Value>,
-    path: &str,
-    depth: usize,
-    errors: &mut Vec<String>,
-) {
-    if let Some(Value::Array(required)) = s.get("required") {
-        for r in required.iter().filter_map(|r| r.as_str()) {
-            if !obj.contains_key(r) {
-                push(errors, path, format!("missing required field '{r}'"));
-            }
-        }
-    }
-    let props = s.get("properties").and_then(|p| p.as_object());
-    for (k, v) in obj {
-        let child = format!("{path}.{k}");
-        match props.and_then(|p| p.get(k)) {
-            Some(sub) => check(root, sub, v, &child, depth + 1, errors),
-            None => match s.get("additionalProperties") {
-                Some(Value::Bool(false)) => push(errors, path, format!("unexpected field '{k}'")),
-                Some(sub @ Value::Object(_)) => check(root, sub, v, &child, depth + 1, errors),
-                _ => {}
-            },
-        }
-    }
-}
-
-fn check_array(
-    root: &Value,
-    s: &Map<String, Value>,
-    items: &[Value],
-    path: &str,
-    depth: usize,
-    errors: &mut Vec<String>,
-) {
-    if let Some(min) = s.get("minItems").and_then(|v| v.as_u64()) {
-        if (items.len() as u64) < min {
-            push(errors, path, format!("needs at least {min} items"));
-        }
-    }
-    if let Some(max) = s.get("maxItems").and_then(|v| v.as_u64()) {
-        if (items.len() as u64) > max {
-            push(errors, path, format!("allows at most {max} items"));
-        }
-    }
-    if let Some(item_schema) = s.get("items") {
-        for (i, item) in items.iter().enumerate() {
-            check(
-                root,
-                item_schema,
-                item,
-                &format!("{path}[{i}]"),
-                depth + 1,
-                errors,
-            );
-        }
-    }
-}
-
-fn check_string(s: &Map<String, Value>, text: &str, path: &str, errors: &mut Vec<String>) {
-    let len = text.chars().count() as u64;
-    if let Some(min) = s.get("minLength").and_then(|v| v.as_u64()) {
-        if len < min {
-            push(errors, path, format!("must be at least {min} characters"));
-        }
-    }
-    if let Some(max) = s.get("maxLength").and_then(|v| v.as_u64()) {
-        if len > max {
-            push(errors, path, format!("must be at most {max} characters"));
-        }
-    }
-    if let Some(Value::String(p)) = s.get("pattern") {
-        match regex::Regex::new(p) {
-            Ok(re) if !re.is_match(text) => push(errors, path, format!("must match pattern {p}")),
-            _ => {}
-        }
     }
 }
 
@@ -324,6 +485,50 @@ mod tests {
         );
         let e = validate(&schema(), &json!({"order_id": 0})).join("\n");
         assert!(e.contains("must be >= 1"), "{e}");
+    }
+
+    #[test]
+    fn integer_must_be_whole_and_in_range() {
+        let s = json!({"type": "integer"});
+        assert!(validate(&s, &json!(3.0)).is_empty());
+        assert!(!validate(&s, &json!(1e25)).is_empty());
+        assert!(!validate(&s, &json!(-1e25)).is_empty());
+        assert!(validate(&s, &json!(u64::MAX)).is_empty());
+    }
+
+    #[test]
+    fn enum_and_const_compare_numbers_by_value() {
+        assert!(validate(&json!({"enum": [1, 2]}), &json!(1.0)).is_empty());
+        assert!(!validate(&json!({"enum": [1, 2]}), &json!(1.5)).is_empty());
+        assert!(validate(&json!({"const": {"a": [2]}}), &json!({"a": [2.0]})).is_empty());
+        assert!(!validate(&json!({"const": "1"}), &json!(1)).is_empty());
+    }
+
+    #[test]
+    fn errors_stop_at_the_cap() {
+        let s = json!({"type": "array", "items": {"type": "string"}});
+        let v = Value::Array((0..10_000).map(|i| json!(i)).collect());
+        assert_eq!(validate(&s, &v).len(), MAX_ERRORS);
+    }
+
+    #[test]
+    fn ref_fragments_are_percent_decoded() {
+        let s = json!({"$ref": "#/$defs/My%20Model", "$defs": {"My Model": {"type": "string"}}});
+        assert!(validate(&s, &json!("x")).is_empty());
+        assert!(!validate(&s, &json!(1)).is_empty());
+    }
+
+    #[test]
+    fn patterns_are_compiled_once_and_oversized_fail_closed() {
+        let v = Validator::new(
+            json!({"properties": {"a": {"pattern": "^a+$"}, "pattern": {"type": "string"}}}),
+        );
+        assert_eq!(v.patterns.len(), 1);
+        assert!(v.validate(&json!({"a": "aaa"})).is_empty());
+        assert!(!v.validate(&json!({"a": "b"})).is_empty());
+        let huge = Validator::new(json!({"pattern": "\\w{1000}{1000}"}));
+        let e = huge.validate(&json!("x")).join("");
+        assert!(e.contains("not supported"), "{e}");
     }
 
     #[test]

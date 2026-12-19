@@ -43,7 +43,9 @@ Example:
     users = await user_loader.load_many([1, 2, 3])
 """
 
+import asyncio
 import inspect
+import logging
 from functools import wraps
 from typing import Any, Callable, Optional, Dict, List
 
@@ -337,18 +339,37 @@ class DataLoader:
         Args:
             batch_fn: An async function that accepts a list of keys and returns
                       a list of results in the same order. Must return one result
-                      per key.
+                      per key (an ``Exception`` instance fails only that key).
         """
         self._batch_fn = batch_fn
-        self._cache: Dict[Any, Any] = {}
+        # key -> Future of its value. A key is cached from the moment it is
+        # first requested, so concurrent loads of one key share one fetch.
+        self._cache: Dict[Any, "asyncio.Future"] = {}
         self._batch: List[Any] = []
+        self._scheduled = False
+
+    def _future_for(self, key: Any) -> "asyncio.Future":
+        fut = self._cache.get(key)
+        if fut is None:
+            loop = asyncio.get_running_loop()
+            fut = loop.create_future()
+            self._cache[key] = fut
+            self._batch.append(key)
+            if not self._scheduled:
+                # Dispatch after every resolver that is ready to run this
+                # turn has queued its keys: one batch call for all of them.
+                self._scheduled = True
+                loop.call_soon(lambda: loop.create_task(self._dispatch()))
+        return fut
 
     async def load(self, key: Any) -> Any:
         """
         Load a single value by key.
 
-        Returns a cached result if available, otherwise adds the key to the
-        current batch, dispatches the batch, and returns the result.
+        Loads requested in the same event-loop turn (e.g. sibling resolvers
+        run with ``asyncio.gather``) are collected and fetched with **one**
+        ``batch_fn`` call; a key already requested reuses its pending or
+        cached result.
 
         Args:
             key: The key to load.
@@ -356,20 +377,11 @@ class DataLoader:
         Returns:
             The value associated with the key.
         """
-        if key in self._cache:
-            return self._cache[key]
-
-        self._batch.append(key)
-        results = await self._dispatch()
-
-        return self._cache.get(key)
+        return await asyncio.shield(self._future_for(key))
 
     async def load_many(self, keys: List[Any]) -> List[Any]:
         """
-        Load multiple values by their keys.
-
-        Keys already present in the cache are returned immediately.
-        Missing keys are batched together in a single dispatch call.
+        Load multiple values by their keys (one batch for all missing keys).
 
         Args:
             keys: A list of keys to load.
@@ -377,20 +389,16 @@ class DataLoader:
         Returns:
             A list of values in the same order as the input keys.
         """
-        missing_keys = [k for k in keys if k not in self._cache]
-
-        if missing_keys:
-            self._batch.extend(missing_keys)
-            await self._dispatch()
-
-        return [self._cache.get(k) for k in keys]
+        futures = [self._future_for(k) for k in keys]
+        return list(await asyncio.gather(*(asyncio.shield(f) for f in futures)))
 
     def clear(self, key: Any = None) -> None:
         """
         Clear cached values.
 
         If a key is provided, only that key is removed from the cache.
-        If no key is provided, the entire cache is cleared.
+        If no key is provided, the entire cache is cleared. A load already in
+        flight still completes for its waiters.
 
         Args:
             key: Optional specific key to remove from the cache.
@@ -402,50 +410,53 @@ class DataLoader:
 
     async def _dispatch(self) -> List[Any]:
         """
-        Execute the batch function with all accumulated keys.
-
-        Drains the internal batch list, calls the batch function, and
-        populates the cache with the returned results. The batch function
-        must return exactly one result per key, in the same order.
-
-        Returns:
-            The list of results from the batch function.
-
-        Raises:
-            ValueError: If the batch function returns a different number
-                        of results than keys provided.
+        Execute the batch function with all accumulated keys and resolve
+        their futures. The batch function must return exactly one result per
+        key, in the same order; otherwise every key of the batch fails with
+        ``ValueError``. A failed key is dropped from the cache (a later load
+        retries it).
         """
-        if not self._batch:
-            return []
-
-        # Drain the batch list
+        self._scheduled = False
         keys = list(self._batch)
         self._batch.clear()
-
-        # Deduplicate while preserving order for the batch call
-        seen = set()
-        unique_keys = []
-        for k in keys:
-            if k not in seen and k not in self._cache:
-                seen.add(k)
-                unique_keys.append(k)
-
-        if not unique_keys:
+        if not keys:
             return []
-
-        # Call the batch function
-        results = await self._batch_fn(unique_keys)
-
-        if len(results) != len(unique_keys):
-            raise ValueError(
-                f"DataLoader batch function returned {len(results)} results "
-                f"for {len(unique_keys)} keys. Must return exactly one result per key."
-            )
-
-        # Populate cache
-        for key, value in zip(unique_keys, results):
-            self._cache[key] = value
-
+        futures = {}
+        for k in keys:
+            fut = self._cache.get(k)
+            if fut is not None and not fut.done():
+                futures[k] = fut
+        if not futures:
+            return []
+        unique_keys = list(futures)
+        try:
+            results = self._batch_fn(unique_keys)
+            if inspect.isawaitable(results):
+                results = await results
+            results = list(results)
+            if len(results) != len(unique_keys):
+                raise ValueError(
+                    f"DataLoader batch function returned {len(results)} results "
+                    f"for {len(unique_keys)} keys. Must return exactly one result per key."
+                )
+        except BaseException as exc:
+            for k, fut in futures.items():
+                if self._cache.get(k) is fut:
+                    del self._cache[k]
+                if not fut.done():
+                    fut.set_exception(exc)
+            if isinstance(exc, Exception):
+                return []
+            raise
+        for k, value in zip(unique_keys, results):
+            fut = futures[k]
+            if isinstance(value, Exception):
+                if self._cache.get(k) is fut:
+                    del self._cache[k]
+                if not fut.done():
+                    fut.set_exception(value)
+            elif not fut.done():
+                fut.set_result(value)
         return results
 
 
@@ -476,6 +487,7 @@ class GraphQL:
         max_depth: Optional[int] = 10,
         max_complexity: Optional[int] = 1000,
         introspection: bool = False,
+        debug: bool = False,
     ):
         """
         Initialize the GraphQL engine.
@@ -488,8 +500,13 @@ class GraphQL:
             max_complexity: Most fields per operation, fragments expanded
                 (``None`` = unlimited).
             introspection: Allow ``__schema`` / ``__type`` queries.
+            debug: Put the message of an unexpected resolver exception in the
+                response. Off by default: the client gets ``"Internal server
+                error"`` and the exception is logged. Raise
+                :class:`GraphQLError` for a message meant for the client.
         """
         self._schema = schema or {}
+        self.debug = debug
         self._queries: Dict[str, Callable] = {}
         self._mutations: Dict[str, Callable] = {}
         self._subscriptions: Dict[str, Callable] = {}
@@ -633,10 +650,15 @@ class GraphQL:
                 data[key] = type_name
                 continue
             if name == "__schema":
-                data[key] = _project(self.get_schema(), field["selection"])
+                data[key] = _project(self._introspect_schema(), field["selection"])
                 continue
             if name == "__type":
-                data[key] = None
+                wanted = (field.get("arguments") or {}).get("name")
+                found = next(
+                    (t for t in self._introspect_schema()["types"] if t["name"] == wanted),
+                    None,
+                )
+                data[key] = _project(found, field["selection"])
                 continue
             resolver = resolvers.get(name) or resolvers.get(_snake_case(name))
             if resolver is None:
@@ -660,14 +682,76 @@ class GraphQL:
                 if inspect.isawaitable(value):
                     value = await value
                 data[key] = _project(value, field["selection"])
-            except Exception as exc:
+            except GraphQLError as exc:
                 data[key] = None
                 errors.append({"message": str(exc), "path": [key]})
+            except Exception as exc:
+                # An unexpected exception can carry database messages, row
+                # values or file paths: log it, send a generic message.
+                data[key] = None
+                _log.exception("GraphQL resolver %r failed", name)
+                message = str(exc) if self.debug else "Internal server error"
+                errors.append({"message": message, "path": [key]})
 
         result: Dict[str, Any] = {"data": data}
         if errors:
             result["errors"] = errors
         return result
+
+    def _introspect_schema(self) -> Dict[str, Any]:
+        """A spec-shaped ``__Schema`` value (``queryType``, ``mutationType``,
+        ``subscriptionType``, ``types`` with fields and arguments,
+        ``directives``) derived from the registered resolvers. Python
+        annotations map to ``Int``/``Float``/``String``/``Boolean``/lists;
+        anything else is the ``JSON`` scalar."""
+        roots = [
+            ("Query", self._queries),
+            ("Mutation", self._mutations),
+            ("Subscription", self._subscriptions),
+        ]
+        types: List[Dict[str, Any]] = []
+        for type_name, resolvers in roots:
+            if not resolvers and type_name != "Query":
+                continue
+            types.append({
+                "kind": "OBJECT",
+                "name": type_name,
+                "description": None,
+                "fields": [_introspect_field(n, f) for n, f in resolvers.items()],
+                "inputFields": None,
+                "interfaces": [],
+                "enumValues": None,
+                "possibleTypes": None,
+                "ofType": None,
+            })
+        for scalar in ("String", "Int", "Float", "Boolean", "ID", "JSON"):
+            types.append({
+                "kind": "SCALAR", "name": scalar, "description": None,
+                "fields": None, "inputFields": None, "interfaces": None,
+                "enumValues": None, "possibleTypes": None, "ofType": None,
+            })
+        return {
+            "description": None,
+            "queryType": {"kind": "OBJECT", "name": "Query"},
+            "mutationType": {"kind": "OBJECT", "name": "Mutation"} if self._mutations else None,
+            "subscriptionType": (
+                {"kind": "OBJECT", "name": "Subscription"} if self._subscriptions else None
+            ),
+            "types": types,
+            "directives": [
+                {
+                    "name": d,
+                    "description": None,
+                    "locations": ["FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"],
+                    "args": [{
+                        "name": "if", "description": None, "defaultValue": None,
+                        "type": {"kind": "NON_NULL", "name": None,
+                                 "ofType": {"kind": "SCALAR", "name": "Boolean", "ofType": None}},
+                    }],
+                }
+                for d in ("skip", "include")
+            ],
+        }
 
     def get_schema(self) -> Dict[str, Any]:
         """
@@ -826,47 +910,14 @@ class Schema:
             gql = schema.build()
         """
         gql = GraphQL(**limits)
-
-        for item in self._queries:
-            if isinstance(item, Query):
-                gql.add_query(item)
-            elif callable(item) and not isinstance(item, type):
-                gql.add_query(item)
-            elif isinstance(item, type):
-                # Class-based: register each method as a query
-                for attr_name in dir(item):
-                    if attr_name.startswith("_"):
-                        continue
-                    attr = getattr(item, attr_name)
-                    if callable(attr):
-                        gql.add_query(attr)
-
-        for item in self._mutations:
-            if isinstance(item, Mutation):
-                gql.add_mutation(item)
-            elif callable(item) and not isinstance(item, type):
-                gql.add_mutation(item)
-            elif isinstance(item, type):
-                for attr_name in dir(item):
-                    if attr_name.startswith("_"):
-                        continue
-                    attr = getattr(item, attr_name)
-                    if callable(attr):
-                        gql.add_mutation(attr)
-
-        for item in self._subscriptions:
-            if isinstance(item, Subscription):
-                gql.add_subscription(item)
-            elif callable(item) and not isinstance(item, type):
-                gql.add_subscription(item)
-            elif isinstance(item, type):
-                for attr_name in dir(item):
-                    if attr_name.startswith("_"):
-                        continue
-                    attr = getattr(item, attr_name)
-                    if callable(attr):
-                        gql.add_subscription(attr)
-
+        for items, add in (
+            (self._queries, gql.add_query),
+            (self._mutations, gql.add_mutation),
+            (self._subscriptions, gql.add_subscription),
+        ):
+            for item in items:
+                for resolver in _class_resolvers(item) if isinstance(item, type) else [item]:
+                    add(resolver)
         return gql
 
     def __repr__(self) -> str:
@@ -880,6 +931,107 @@ class Schema:
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+
+_log = logging.getLogger("cello.graphql")
+
+
+class GraphQLError(Exception):
+    """Raise from a resolver to send its message to the client. Any other
+    exception is reported as ``"Internal server error"`` unless the engine
+    runs with ``debug=True``."""
+
+
+def _class_resolvers(cls: type) -> List[Callable]:
+    """The public methods of a resolver class, bound so they are called as
+    ``resolver(info, **args)``.
+
+    The class is instantiated (it must take no arguments); its methods are
+    taken from the instance, so a plain ``def users(self, info)`` works.
+    Static and class methods work either way. (Registering
+    ``getattr(cls, name)`` passed ``info`` as ``self`` and crashed.)
+    """
+    try:
+        owner = cls()
+    except TypeError as exc:
+        raise TypeError(
+            f"GraphQL resolver class {cls.__name__} must be constructible "
+            f"without arguments: {exc}"
+        ) from None
+    out = []
+    for attr_name in dir(cls):
+        if attr_name.startswith("_"):
+            continue
+        attr = getattr(owner, attr_name)
+        if isinstance(attr, (Query, Mutation, Subscription)):
+            out.append(attr)
+        elif callable(attr) and not isinstance(attr, type):
+            out.append(attr)
+    return out
+
+
+_SCALARS = {int: "Int", float: "Float", str: "String", bool: "Boolean"}
+
+
+def _type_ref(annotation: Any, non_null: bool = False) -> Dict[str, Any]:
+    """An introspection ``__Type`` reference for a Python annotation."""
+    import types
+    import typing
+
+    ref: Dict[str, Any]
+    origin = typing.get_origin(annotation)
+    args = typing.get_args(annotation)
+    if origin is typing.Union or origin is types.UnionType:
+        inner = [a for a in args if a is not type(None)]
+        if len(inner) == 1:
+            return _type_ref(inner[0], False)
+        ref = {"kind": "SCALAR", "name": "JSON", "ofType": None}
+    elif annotation in (list, tuple) or origin in (list, tuple):
+        item = args[0] if args else Any
+        ref = {"kind": "LIST", "name": None, "ofType": _type_ref(item)}
+    elif annotation in _SCALARS:
+        ref = {"kind": "SCALAR", "name": _SCALARS[annotation], "ofType": None}
+    else:
+        ref = {"kind": "SCALAR", "name": "JSON", "ofType": None}
+    if non_null:
+        return {"kind": "NON_NULL", "name": None, "ofType": ref}
+    return ref
+
+
+def _introspect_field(name: str, func: Callable) -> Dict[str, Any]:
+    """An introspection ``__Field`` for one resolver."""
+    import typing
+
+    try:
+        sig = inspect.signature(func)
+    except (TypeError, ValueError):
+        sig = None
+    try:
+        hints = typing.get_type_hints(func)
+    except Exception:
+        hints = {}
+    args = []
+    if sig is not None:
+        params = [p for n, p in sig.parameters.items() if n not in ("self", "cls")]
+        for p in params[1:]:  # the first is ``info``
+            if p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
+                continue
+            ann = hints.get(p.name, Any)
+            required = p.default is inspect.Parameter.empty
+            args.append({
+                "name": p.name,
+                "description": None,
+                "type": _type_ref(ann, non_null=required and ann is not Any),
+                "defaultValue": None if required else repr(p.default),
+            })
+    return {
+        "name": name,
+        "description": inspect.getdoc(func),
+        "args": args,
+        "type": _type_ref(hints.get("return", Any)),
+        "isDeprecated": False,
+        "deprecationReason": None,
+    }
 
 
 def _snake_case(name: str) -> str:
@@ -902,18 +1054,33 @@ def _project(value: Any, selection: List[Dict[str, Any]]) -> Any:
         return value
     if isinstance(value, (list, tuple)):
         return [_project(item, selection) for item in value]
+    typename = None if isinstance(value, dict) else type(value).__name__
+    if not isinstance(value, dict):
+        # ORM models go through ``to_dict()`` so ``write_only`` fields stay hidden.
+        try:
+            from .orm import Model as _OrmModel
+        except Exception:  # pragma: no cover - orm always importable
+            _OrmModel = None
+        if _OrmModel is not None and isinstance(value, _OrmModel):
+            value = value.to_dict()
     out: Dict[str, Any] = {}
     for field in selection:
         name = field["name"]
         if name == "__typename":
-            out[field["alias"]] = type(value).__name__ if not isinstance(value, dict) else None
+            out[field["alias"]] = typename
             continue
-        if isinstance(value, dict):
+        if name.startswith("_"):
+            # Never expose private or dunder attributes (``__class__``,
+            # ``__dict__``, ...) to a client-written query.
+            child = None
+        elif isinstance(value, dict):
             child = value.get(name)
         else:
             child = getattr(value, name, None)
+            # Methods are not fields: calling arbitrary zero-argument methods
+            # (``delete()``, ``close()``) on behalf of a query is unsafe.
             if callable(child):
-                child = child()
+                child = None
         out[field["alias"]] = _project(child, field["selection"])
     return out
 

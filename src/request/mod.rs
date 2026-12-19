@@ -106,7 +106,13 @@ impl Request {
         headers: Option<HashMap<String, String>>,
         body: Option<Vec<u8>>,
     ) -> Self {
-        let headers_map = headers.unwrap_or_default();
+        // Header names are stored lowercase, as the server does, so
+        // `Request(headers={"Content-Type": ...})` sets `content_type` too.
+        let headers_map: HashMap<String, String> = headers
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| (k.to_ascii_lowercase(), v))
+            .collect();
         let content_type = headers_map.get("content-type").cloned();
 
         Request {
@@ -280,11 +286,17 @@ impl Request {
     /// Get a header by name (case-insensitive).
     #[pyo3(signature = (key, default=None))]
     pub fn get_header(&self, key: &str, default: Option<&str>) -> Option<String> {
-        let key_lower = key.to_lowercase();
+        // Names are stored lowercase: try the exact key first, then a
+        // case-insensitive scan (no per-header allocation).
         self.headers
-            .iter()
-            .find(|(k, _)| k.to_lowercase() == key_lower)
-            .map(|(_, v)| v.clone())
+            .get(key)
+            .or_else(|| {
+                self.headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(key))
+                    .map(|(_, v)| v)
+            })
+            .cloned()
             .or_else(|| default.map(|s| s.to_string()))
     }
 
@@ -361,13 +373,14 @@ impl Request {
         if !self.forwarded_headers_trusted() {
             return false;
         }
-        // Check X-Forwarded-Proto header
+        // Check X-Forwarded-Proto header. A repeated header arrives joined
+        // with ", "; the last value was set by the nearest (trusted) proxy.
         if let Some(proto) = self.get_header("x-forwarded-proto", None) {
-            return proto.to_lowercase() == "https";
+            return last_forwarded(&proto).eq_ignore_ascii_case("https");
         }
         // Check scheme header
         self.get_header("x-forwarded-scheme", None)
-            .map(|s| s.to_lowercase() == "https")
+            .map(|s| last_forwarded(&s).eq_ignore_ascii_case("https"))
             .unwrap_or(false)
     }
 
@@ -375,7 +388,7 @@ impl Request {
     pub fn host(&self) -> Option<String> {
         if self.forwarded_headers_trusted() {
             if let Some(h) = self.get_header("x-forwarded-host", None) {
-                return Some(h);
+                return Some(last_forwarded(&h).to_string());
             }
         }
         self.get_header("host", None)
@@ -470,6 +483,11 @@ impl Request {
     pub fn _inject_database(&mut self, client: PyObject) {
         self.database_client = Some(Arc::new(client));
     }
+}
+
+/// The last entry of a comma-joined forwarded header value (`"a, b"` → `"b"`).
+fn last_forwarded(value: &str) -> &str {
+    value.rsplit(',').next().unwrap_or(value).trim()
 }
 
 impl Request {
@@ -615,6 +633,26 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_py_new_lowercases_headers_and_forwarded_lists() {
+        let mut h = HashMap::new();
+        h.insert("Content-Type".to_string(), "application/json".to_string());
+        h.insert("X-Forwarded-Proto".to_string(), "http, https".to_string());
+        h.insert(
+            "X-Forwarded-Host".to_string(),
+            "evil.example, app.example".to_string(),
+        );
+        let r = Request::py_new("GET".into(), "/".into(), None, None, Some(h), None);
+        assert_eq!(r.content_type(), Some("application/json".to_string()));
+        assert_eq!(
+            r.get_header("CONTENT-TYPE", None).as_deref(),
+            Some("application/json")
+        );
+        // No remote address (constructed in Python): forwarded headers count.
+        assert!(r.is_secure());
+        assert_eq!(r.host().as_deref(), Some("app.example"));
+    }
 
     #[test]
     fn test_request_creation() {

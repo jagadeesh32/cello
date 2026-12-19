@@ -463,8 +463,47 @@ fn generate_operation_id(method: &str, path: &str) -> String {
 // Swagger UI HTML Generator
 // ============================================================================
 
-/// Generate Swagger UI HTML page.
+/// Escape text for HTML element content and quoted attribute values.
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// A JavaScript string literal (quotes included) that is also safe inside an
+/// HTML `<script>` element: JSON-encoded, with `<`, `>`, `&` and the JS line
+/// separators U+2028/U+2029 written as `\u` escapes, so the value can neither
+/// end the string nor the script (`</script>`).
+fn js_string(s: &str) -> String {
+    let json = serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    let mut out = String::with_capacity(json.len());
+    for ch in json.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Generate Swagger UI HTML page. `title` and `openapi_url` are escaped for
+/// their HTML / JavaScript contexts.
 pub fn swagger_ui_html(openapi_url: &str, title: &str) -> String {
+    let title = html_escape(title);
+    let openapi_url = js_string(openapi_url);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -484,7 +523,7 @@ pub fn swagger_ui_html(openapi_url: &str, title: &str) -> String {
     <script>
         window.onload = () => {{
             window.ui = SwaggerUIBundle({{
-                url: "{openapi_url}",
+                url: {openapi_url},
                 dom_id: '#swagger-ui',
                 deepLinking: true,
                 presets: [SwaggerUIBundle.presets.apis, SwaggerUIBundle.SwaggerUIStandalonePreset],
@@ -497,8 +536,10 @@ pub fn swagger_ui_html(openapi_url: &str, title: &str) -> String {
     )
 }
 
-/// Generate ReDoc HTML page.
+/// Generate ReDoc HTML page. `title` and `openapi_url` are HTML-escaped.
 pub fn redoc_html(openapi_url: &str, title: &str) -> String {
+    let title = html_escape(title);
+    let openapi_url = html_escape(openapi_url);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -638,5 +679,25 @@ mod tests {
         let html = swagger_ui_html("/openapi.json", "My API");
         assert!(html.contains("swagger-ui"));
         assert!(html.contains("/openapi.json"));
+    }
+
+    /// Review fix (H39): title / URL cannot inject markup or script.
+    #[test]
+    fn test_docs_html_escapes_title_and_url() {
+        let evil_title = "</title><script>alert(1)</script>";
+        let evil_url = "/x\"});alert(1);</script><script>//";
+        let html = swagger_ui_html(evil_url, evil_title);
+        assert!(!html.contains("<script>alert(1)"));
+        assert!(!html.contains("</script><script>//"));
+        assert!(html.contains("&lt;/title&gt;&lt;script&gt;"));
+        assert!(html.contains("url: \"/x\\\"});alert(1);\\u003c/script\\u003e"));
+        let html = redoc_html("/o\"><script>x</script>", evil_title);
+        assert!(!html.contains("<script>x"));
+        assert!(html.contains("spec-url=\"/o&quot;&gt;&lt;script&gt;"));
+        assert!(html.contains("&lt;/title&gt;"));
+        // Ordinary values are unchanged.
+        let html = swagger_ui_html("/openapi.json", "My API");
+        assert!(html.contains("url: \"/openapi.json\","));
+        assert!(html.contains("<title>My API - Swagger UI</title>"));
     }
 }

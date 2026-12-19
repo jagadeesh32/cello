@@ -80,7 +80,9 @@ impl PyMiniJinjaEngine {
 
         if auto_escape {
             env.set_auto_escape_callback(|name: &str| -> minijinja::AutoEscape {
-                if name.ends_with(".html") || name.ends_with(".htm") || name.ends_with(".xml") {
+                // Extensions compare case-insensitively: `INDEX.HTML` is HTML.
+                let lower = name.to_ascii_lowercase();
+                if lower.ends_with(".html") || lower.ends_with(".htm") || lower.ends_with(".xml") {
                     minijinja::AutoEscape::Html
                 } else {
                     minijinja::AutoEscape::None
@@ -169,9 +171,20 @@ impl PyMiniJinjaEngine {
     ) -> PyResult<String> {
         let ctx = pydict_to_json(context, py)?;
         let inner = self.inner.read();
-        inner.env.render_str(source, &ctx).map_err(|e| {
-            pyo3::exceptions::PyValueError::new_err(format!("MiniJinja: render error: {}", e))
-        })
+        // Inline templates are HTML-escaped when auto-escaping is on (they
+        // used to be rendered under the name `<string>`, which never escaped).
+        let name = if self.auto_escape {
+            "<string>.html"
+        } else {
+            "<string>"
+        };
+        inner
+            .env
+            .template_from_named_str(name, source)
+            .and_then(|t| t.render(&ctx))
+            .map_err(|e| {
+                pyo3::exceptions::PyValueError::new_err(format!("MiniJinja: render error: {}", e))
+            })
     }
 
     /// Add a global variable available in every template rendered by this engine.
@@ -259,8 +272,37 @@ pub fn pydict_to_json(dict: &PyDict, _py: Python<'_>) -> PyResult<serde_json::Va
     Ok(serde_json::Value::Object(map))
 }
 
+/// Deepest nesting converted; deeper (or cyclic) data raises `ValueError`
+/// instead of overflowing the stack. Matches the JSON serializer's limit.
+const MAX_CONTEXT_DEPTH: usize = 256;
+
 /// Recursively convert any Python object to `serde_json::Value`.
 pub fn pyobj_to_json(val: &PyAny) -> PyResult<serde_json::Value> {
+    pyobj_to_json_at(val, 0)
+}
+
+fn dict_to_json(d: &PyDict, depth: usize, skip_private: bool) -> PyResult<serde_json::Value> {
+    let mut map = serde_json::Map::new();
+    for (k, v) in d.iter() {
+        let key: String = match k.extract() {
+            Ok(s) => s,
+            Err(_) => k.str()?.to_string(),
+        };
+        // Skip private/dunder attributes of objects
+        if skip_private && key.starts_with('_') {
+            continue;
+        }
+        map.insert(key, pyobj_to_json_at(v, depth + 1)?);
+    }
+    Ok(serde_json::Value::Object(map))
+}
+
+fn pyobj_to_json_at(val: &PyAny, depth: usize) -> PyResult<serde_json::Value> {
+    if depth > MAX_CONTEXT_DEPTH {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "MiniJinja: context nested deeper than {MAX_CONTEXT_DEPTH} levels (cyclic data?)"
+        )));
+    }
     // None
     if val.is_none() {
         return Ok(serde_json::Value::Null);
@@ -270,10 +312,15 @@ pub fn pyobj_to_json(val: &PyAny) -> PyResult<serde_json::Value> {
         let b: bool = val.extract()?;
         return Ok(serde_json::Value::Bool(b));
     }
-    // int
+    // int (wider than 64 bits: rendered from its exact decimal digits)
     if val.is_instance_of::<PyInt>() {
-        let i: i64 = val.extract()?;
-        return Ok(serde_json::json!(i));
+        if let Ok(i) = val.extract::<i64>() {
+            return Ok(serde_json::json!(i));
+        }
+        if let Ok(u) = val.extract::<u64>() {
+            return Ok(serde_json::json!(u));
+        }
+        return Ok(serde_json::Value::String(val.str()?.to_string()));
     }
     // float
     if val.is_instance_of::<PyFloat>() {
@@ -286,40 +333,28 @@ pub fn pyobj_to_json(val: &PyAny) -> PyResult<serde_json::Value> {
         return Ok(serde_json::Value::String(s));
     }
     // list / tuple → JSON array
-    if val.is_instance_of::<PyList>() {
-        let list = val.downcast::<PyList>()?;
-        let arr: Vec<serde_json::Value> =
-            list.iter().map(pyobj_to_json).collect::<PyResult<_>>()?;
+    if let Ok(list) = val.downcast::<PyList>() {
+        let arr: Vec<serde_json::Value> = list
+            .iter()
+            .map(|v| pyobj_to_json_at(v, depth + 1))
+            .collect::<PyResult<_>>()?;
         return Ok(serde_json::Value::Array(arr));
     }
-    if val.is_instance_of::<PyTuple>() {
-        let tup = val.downcast::<PyTuple>()?;
-        let arr: Vec<serde_json::Value> = tup.iter().map(pyobj_to_json).collect::<PyResult<_>>()?;
+    if let Ok(tup) = val.downcast::<PyTuple>() {
+        let arr: Vec<serde_json::Value> = tup
+            .iter()
+            .map(|v| pyobj_to_json_at(v, depth + 1))
+            .collect::<PyResult<_>>()?;
         return Ok(serde_json::Value::Array(arr));
     }
     // dict → JSON object
-    if val.is_instance_of::<PyDict>() {
-        let dict = val.downcast::<PyDict>()?;
-        let mut map = serde_json::Map::new();
-        for (k, v) in dict.iter() {
-            let key: String = k.extract().unwrap_or_else(|_| k.str().unwrap().to_string());
-            map.insert(key, pyobj_to_json(v)?);
-        }
-        return Ok(serde_json::Value::Object(map));
+    if let Ok(dict) = val.downcast::<PyDict>() {
+        return dict_to_json(dict, depth, false);
     }
     // Dataclass / object with __dict__ → recurse into dict
     if let Ok(obj_dict) = val.getattr("__dict__") {
         if let Ok(d) = obj_dict.downcast::<PyDict>() {
-            let mut map = serde_json::Map::new();
-            for (k, v) in d.iter() {
-                let key: String = k.extract().unwrap_or_else(|_| k.str().unwrap().to_string());
-                // Skip private/dunder attributes
-                if key.starts_with('_') {
-                    continue;
-                }
-                map.insert(key, pyobj_to_json(v)?);
-            }
-            return Ok(serde_json::Value::Object(map));
+            return dict_to_json(d, depth, true);
         }
     }
     // Fallback: stringify
@@ -453,5 +488,29 @@ mod tests {
         assert!(result.contains("1"));
         assert!(result.contains("2"));
         assert!(result.contains("3"));
+    }
+
+    #[test]
+    fn test_escape_case_insensitive_render_string_and_cycles() {
+        pyo3::prepare_freethreaded_python();
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("INDEX.HTML"), "{{ x }}").unwrap();
+        let engine = PyMiniJinjaEngine::new(dir.path().to_str().unwrap(), true).unwrap();
+        Python::with_gil(|py| {
+            let ctx = PyDict::new(py);
+            ctx.set_item("x", "<b>").unwrap();
+            assert_eq!(engine.render("INDEX.HTML", ctx, py).unwrap(), "&lt;b&gt;");
+            assert_eq!(
+                engine.render_string("{{ x }}", ctx, py).unwrap(),
+                "&lt;b&gt;"
+            );
+            let raw = PyMiniJinjaEngine::new(dir.path().to_str().unwrap(), false).unwrap();
+            assert_eq!(raw.render_string("{{ x }}", ctx, py).unwrap(), "<b>");
+
+            let cyc = pyo3::types::PyList::empty(py);
+            cyc.append(cyc).unwrap();
+            ctx.set_item("x", cyc).unwrap();
+            assert!(engine.render_string("{{ x }}", ctx, py).is_err());
+        });
     }
 }

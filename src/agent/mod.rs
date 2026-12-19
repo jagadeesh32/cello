@@ -59,21 +59,13 @@ impl PyAgentProvider {
                 "unknown provider kind {kind:?}: use 'anthropic' or 'openai'"
             ))
         })?;
-        if !(timeout > 0.0 && timeout.is_finite()) {
-            return Err(PyValueError::new_err(
-                "timeout must be a positive number of seconds",
-            ));
-        }
+        let timeout = Duration::try_from_secs_f64(timeout)
+            .ok()
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| PyValueError::new_err("timeout must be a positive number of seconds"))?;
         let headers = headers.unwrap_or_default().into_iter().collect();
-        let inner = Provider::new(
-            kind,
-            api_key,
-            base_url,
-            Duration::from_secs_f64(timeout),
-            max_retries,
-            headers,
-        )
-        .map_err(to_py_err)?;
+        let inner = Provider::new(kind, api_key, base_url, timeout, max_retries, headers)
+            .map_err(to_py_err)?;
         Ok(Self {
             inner: Arc::new(inner),
         })
@@ -185,7 +177,8 @@ impl Drop for PyAgentStream {
 /// A tool's input JSON Schema, validated natively.
 #[pyclass(name = "ToolSchema", module = "cello._cello")]
 pub struct PyToolSchema {
-    schema: Value,
+    // Patterns are compiled once here, not on every validation.
+    validator: validate::Validator,
 }
 
 #[pymethods]
@@ -198,18 +191,20 @@ impl PyToolSchema {
                 "a tool schema must be a dict (JSON Schema object)",
             ));
         }
-        Ok(Self { schema })
+        Ok(Self {
+            validator: validate::Validator::new(schema),
+        })
     }
 
     /// Validate tool arguments. Returns a list of error strings (empty = valid).
     fn validate(&self, py: Python<'_>, value: &PyAny) -> PyResult<Vec<String>> {
         let value = to_json(py, value)?;
-        Ok(py.allow_threads(|| validate::validate(&self.schema, &value)))
+        Ok(py.allow_threads(|| self.validator.validate(&value)))
     }
 
     #[getter]
     fn schema(&self, py: Python<'_>) -> PyResult<PyObject> {
-        json_to_python(py, &self.schema)
+        json_to_python(py, self.validator.schema())
     }
 }
 

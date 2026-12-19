@@ -100,7 +100,7 @@ app.run(logs=False)
 from cello import StaticFilesConfig
 
 app.enable_static_files(StaticFilesConfig(
-    directory="./static",
+    root="./static",
     prefix="/static",
     index_file="index.html",
     cache_max_age=3600,

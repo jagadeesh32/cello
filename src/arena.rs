@@ -64,51 +64,22 @@ impl Default for RequestArena {
     }
 }
 
-/// Scope guard for using thread-local arena.
-pub struct ArenaScope<'a> {
-    _marker: std::marker::PhantomData<&'a ()>,
-}
-
-impl<'a> ArenaScope<'a> {
-    /// Create a new arena scope.
-    pub fn new() -> Self {
-        ArenaScope {
-            _marker: std::marker::PhantomData,
+/// Run `f` with the thread-local request arena, then reset it.
+///
+/// Allocations borrow from the `&Bump` passed to the closure, so the borrow
+/// checker keeps them from outliving the call (the previous `ArenaScope`
+/// guard transmuted them to an unconstrained lifetime, which allowed a
+/// use-after-free from safe code). A nested call on the same thread gets a
+/// private temporary arena instead of resetting the outer one.
+pub fn with_request_arena<R>(f: impl FnOnce(&Bump) -> R) -> R {
+    REQUEST_ARENA.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut arena) => {
+            let out = f(&arena);
+            arena.reset();
+            out
         }
-    }
-
-    /// Allocate a string in the thread-local arena.
-    pub fn alloc_str(&self, s: &str) -> &'a str {
-        REQUEST_ARENA.with(|arena| {
-            let arena = arena.borrow();
-            // SAFETY: The string is valid for the lifetime of the arena scope
-            unsafe { std::mem::transmute(arena.alloc_str(s)) }
-        })
-    }
-
-    /// Allocate bytes in the thread-local arena.
-    pub fn alloc_bytes(&self, bytes: &[u8]) -> &'a [u8] {
-        REQUEST_ARENA.with(|arena| {
-            let arena = arena.borrow();
-            // SAFETY: The bytes are valid for the lifetime of the arena scope
-            unsafe { std::mem::transmute(arena.alloc_slice_copy(bytes)) }
-        })
-    }
-}
-
-impl<'a> Default for ArenaScope<'a> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<'a> Drop for ArenaScope<'a> {
-    fn drop(&mut self) {
-        // Reset the thread-local arena when scope ends
-        REQUEST_ARENA.with(|arena| {
-            arena.borrow_mut().reset();
-        });
-    }
+        Err(_) => f(&Bump::new()),
+    })
 }
 
 /// Zero-copy string slice that borrows from arena.
@@ -182,11 +153,15 @@ mod tests {
     }
 
     #[test]
-    fn test_arena_scope() {
-        let scope = ArenaScope::new();
-        let s = scope.alloc_str("test string");
-        assert_eq!(s, "test string");
-        // Arena is reset when scope is dropped
+    fn test_with_request_arena() {
+        let len = with_request_arena(|arena| {
+            let s = arena.alloc_str("test string");
+            // A nested call must not reset the outer arena.
+            let inner = with_request_arena(|a| a.alloc_str("inner").len());
+            assert_eq!(s, "test string");
+            inner + s.len()
+        });
+        assert_eq!(len, 16);
     }
 
     #[test]

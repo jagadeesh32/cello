@@ -45,7 +45,14 @@ pub fn parse_size(s: &str) -> Option<usize> {
         return None;
     };
 
-    let num: f64 = num_str.trim().parse().ok()?;
+    let num_str = num_str.trim();
+    // Only plain non-negative decimals: `f64::from_str` also accepts `-10`,
+    // `nan`, `inf`, `infinity`, `1e9`, which would saturate to 0 or
+    // usize::MAX (no limit at all).
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let num: f64 = num_str.parse().ok()?;
     let multiplier: f64 = match unit {
         "gb" => 1024.0 * 1024.0 * 1024.0,
         "mb" => 1024.0 * 1024.0,
@@ -54,7 +61,11 @@ pub fn parse_size(s: &str) -> Option<usize> {
         _ => return None,
     };
 
-    Some((num * multiplier) as usize)
+    let bytes = num * multiplier;
+    if !bytes.is_finite() || bytes < 0.0 || bytes >= usize::MAX as f64 {
+        return None;
+    }
+    Some(bytes as usize)
 }
 
 /// Format bytes as human-readable string.
@@ -126,8 +137,9 @@ impl BodyLimitConfig {
     /// Set limit for specific Content-Type.
     pub fn content_type(mut self, content_type: &str, size: &str) -> Self {
         if let Some(bytes) = parse_size(size) {
+            // Media types are case-insensitive; matched lower-cased.
             self.content_type_limits
-                .insert(content_type.to_string(), bytes);
+                .insert(content_type.trim().to_ascii_lowercase(), bytes);
         }
         self
     }
@@ -157,44 +169,68 @@ impl BodyLimitConfig {
     }
 
     /// Get limit for a request.
+    ///
+    /// The most specific route (longest matching prefix) wins; then the
+    /// media type (the part before `;`, compared exactly, case-insensitive —
+    /// a substring match let `text/plain; x=multipart/form-data` pick the
+    /// larger multipart limit); then the default.
     pub fn get_limit(&self, path: &str, content_type: Option<&str>) -> usize {
-        // Check route-specific limits first
-        for (pattern, limit) in &self.route_limits {
-            if path_matches_skip(path, pattern) {
-                return *limit;
-            }
+        // Check route-specific limits first (HashMap order is random: pick
+        // the longest pattern, not the first one iterated).
+        if let Some((_, limit)) = self
+            .route_limits
+            .iter()
+            .filter(|(pattern, _)| path_matches_skip(path, pattern))
+            .max_by_key(|(pattern, _)| pattern.trim_end_matches('/').len())
+        {
+            return *limit;
         }
 
         // Check content-type specific limits
         if let Some(ct) = content_type {
-            let ct_lower = ct.to_lowercase();
+            let media = ct
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
 
             // Check JSON
-            if ct_lower.contains("application/json") {
+            if media == "application/json" || media.ends_with("+json") {
                 if let Some(limit) = self.json_limit {
                     return limit;
                 }
             }
 
             // Check form
-            if ct_lower.contains("application/x-www-form-urlencoded") {
+            if media == "application/x-www-form-urlencoded" {
                 if let Some(limit) = self.form_limit {
                     return limit;
                 }
             }
 
             // Check multipart
-            if ct_lower.contains("multipart/form-data") {
+            if media == "multipart/form-data" {
                 if let Some(limit) = self.multipart_limit {
                     return limit;
                 }
             }
 
-            // Check custom content-type limits
-            for (ct_pattern, limit) in &self.content_type_limits {
-                if ct_lower.contains(ct_pattern) {
-                    return *limit;
-                }
+            // Check custom content-type limits: exact media type, or a
+            // `type/*` wildcard.
+            let custom = self
+                .content_type_limits
+                .iter()
+                .filter(|(pattern, _)| {
+                    let p = pattern.split(';').next().unwrap_or("").trim();
+                    media == p
+                        || p.strip_suffix('*').is_some_and(|prefix| {
+                            prefix.ends_with('/') && media.starts_with(prefix)
+                        })
+                })
+                .max_by_key(|(pattern, _)| pattern.len());
+            if let Some((_, limit)) = custom {
+                return *limit;
             }
         }
 
@@ -276,10 +312,9 @@ impl Default for BodyLimitMiddleware {
 
 impl Middleware for BodyLimitMiddleware {
     fn before(&self, request: &mut Request) -> MiddlewareResult {
-        // Only check for requests that might have a body
-        if request.method == "GET" || request.method == "HEAD" || request.method == "OPTIONS" {
-            return Ok(MiddlewareAction::Continue);
-        }
+        // Every method is checked: the server collects a body for any of
+        // them (OPTIONS and DELETE included), so skipping some by method let
+        // an oversized body through.
 
         // Get Content-Type
         let content_type = request.headers.get("content-type").map(|s| s.as_str());
@@ -455,6 +490,55 @@ mod tests {
             50 * 1024 * 1024
         );
         assert_eq!(config.get_limit("/other", None), 10 * 1024 * 1024);
+    }
+
+    #[test]
+    fn parse_size_rejects_non_finite_and_negative() {
+        for bad in [
+            "-10mb",
+            "nanmb",
+            "infmb",
+            "infinitymb",
+            "-1",
+            "1e9mb",
+            "mb",
+            "99999999999999999999gb",
+        ] {
+            assert_eq!(parse_size(bad), None, "{bad}");
+        }
+        assert_eq!(parse_size(" 2 KB "), Some(2048));
+    }
+
+    #[test]
+    fn longest_route_and_exact_media_type_win() {
+        let mut config = BodyLimitConfig::new("1kb")
+            .multipart("50mb")
+            .content_type("Text/CSV", "2kb");
+        for i in 0..32 {
+            config = config.route(&format!("/r{i}"), "3kb");
+        }
+        config = config.route("/api", "4kb").route("/api/upload", "5kb");
+        for _ in 0..10 {
+            assert_eq!(config.get_limit("/api/upload/x", None), 5 * 1024);
+            assert_eq!(config.get_limit("/api/x", None), 4 * 1024);
+        }
+        assert_eq!(
+            config.get_limit("/x", Some("text/plain; a=multipart/form-data")),
+            1024
+        );
+        assert_eq!(
+            config.get_limit("/x", Some("Multipart/Form-Data; boundary=z")),
+            50 * 1024 * 1024
+        );
+        assert_eq!(config.get_limit("/x", Some("text/csv")), 2048);
+    }
+
+    #[test]
+    fn options_body_is_checked() {
+        let mw = BodyLimitMiddleware::with_limit("10b");
+        let mut req = Request::new("OPTIONS", "/x");
+        req.body = vec![0u8; 100];
+        assert!(mw.before(&mut req).is_err());
     }
 
     #[test]

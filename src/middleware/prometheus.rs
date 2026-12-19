@@ -232,6 +232,13 @@ impl PrometheusMetrics {
 // ============================================================================
 
 /// Prometheus metrics middleware.
+/// Seconds since a fixed process-wide instant. (`Instant::now().elapsed()`,
+/// used before, is always ~0, so every request measured a zero duration.)
+fn monotonic_secs() -> f64 {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    EPOCH.get_or_init(Instant::now).elapsed().as_secs_f64()
+}
+
 pub struct PrometheusMiddleware {
     config: PrometheusConfig,
     metrics: Arc<PrometheusMetrics>,
@@ -308,6 +315,18 @@ impl PrometheusMiddleware {
     }
 
     /// Build label values based on config.
+    /// `labels` (from `build_labels`) without the status label, for the
+    /// metrics registered without one. Only drops a label when status is
+    /// tracked: otherwise the last label is the path (or method).
+    fn without_status<'a>(&self, labels: &'a [String]) -> Vec<&'a str> {
+        let n = if self.config.track_status {
+            labels.len().saturating_sub(1)
+        } else {
+            labels.len()
+        };
+        labels[..n].iter().map(|s| s.as_str()).collect()
+    }
+
     fn build_labels(&self, method: &str, path: &str, status: u16) -> Vec<String> {
         let mut labels = Vec::new();
 
@@ -386,33 +405,21 @@ impl Middleware for PrometheusMiddleware {
         let labels = self.build_labels(&request.method, &request.path, 0);
         self.metrics
             .http_requests_in_progress
-            .with_label_values(
-                &labels
-                    .iter()
-                    .take(labels.len().saturating_sub(1))
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>(),
-            )
+            .with_label_values(&self.without_status(&labels))
             .inc();
 
         // Track request size
         if self.config.track_body_size && !request.body.is_empty() {
             self.metrics
                 .http_request_size_bytes
-                .with_label_values(
-                    &labels
-                        .iter()
-                        .take(labels.len().saturating_sub(1))
-                        .map(|s| s.as_str())
-                        .collect::<Vec<_>>(),
-                )
+                .with_label_values(&self.without_status(&labels))
                 .observe(request.body.len() as f64);
         }
 
         // Store start time in request context
         request.context.insert(
             "__prometheus_start_time__".to_string(),
-            serde_json::json!(Instant::now().elapsed().as_secs_f64()),
+            serde_json::json!(monotonic_secs()),
         );
 
         Ok(MiddlewareAction::Continue)
@@ -434,11 +441,7 @@ impl Middleware for PrometheusMiddleware {
             .inc();
 
         // Decrement in-progress requests
-        let in_progress_labels: Vec<&str> = labels
-            .iter()
-            .take(labels.len().saturating_sub(1))
-            .map(|s| s.as_str())
-            .collect();
+        let in_progress_labels = self.without_status(&labels);
         self.metrics
             .http_requests_in_progress
             .with_label_values(&in_progress_labels)
@@ -455,7 +458,7 @@ impl Middleware for PrometheusMiddleware {
         // Track request duration
         if let Some(start_time) = request.context.get("__prometheus_start_time__") {
             if let Some(start) = start_time.as_f64() {
-                let duration = Instant::now().elapsed().as_secs_f64() - start;
+                let duration = (monotonic_secs() - start).max(0.0);
                 self.metrics
                     .http_request_duration_seconds
                     .with_label_values(&label_refs)
@@ -527,10 +530,17 @@ mod tests {
     fn test_metrics_encode() {
         let config = PrometheusConfig::default();
         let metrics = PrometheusMetrics::new(&config).unwrap();
-        let encoded = metrics.encode();
-        assert!(encoded.is_ok());
-
-        let text = encoded.unwrap();
+        // A labelled vector has no samples (and is not exported) until a
+        // label set is observed: the test, not the encoder, was wrong.
+        assert!(!metrics
+            .encode()
+            .unwrap()
+            .contains("cello_http_requests_total"));
+        metrics
+            .http_requests_total
+            .with_label_values(&["GET", "/", "200"])
+            .inc();
+        let text = metrics.encode().unwrap();
         assert!(text.contains("cello_http_requests_total"));
     }
 

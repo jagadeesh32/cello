@@ -100,22 +100,51 @@ pub fn plan(
 }
 
 /// Reject absurd bracket nesting before the recursive-descent parser sees it.
+///
+/// Skips string literals, block strings (`"""..."""`) and `#` comments so a
+/// quote inside a comment cannot hide the brackets that follow it.
 fn check_nesting(query: &str) -> Result<(), String> {
+    let b = query.as_bytes();
     let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for b in query.bytes() {
-        if in_string {
-            match b {
-                _ if escaped => escaped = false,
-                b'\\' => escaped = true,
-                b'"' => in_string = false,
-                _ => {}
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'#' => {
+                while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
+                    i += 1;
+                }
             }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
+            b'"' if b[i..].starts_with(b"\"\"\"") => {
+                i += 3;
+                loop {
+                    if i >= b.len() {
+                        break;
+                    }
+                    if b[i..].starts_with(b"\\\"\"\"") {
+                        i += 4;
+                    } else if b[i..].starts_with(b"\"\"\"") {
+                        i += 3;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() {
+                    match b[i] {
+                        b'\\' => i += 2,
+                        b'"' | b'\n' | b'\r' => {
+                            i += 1;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                continue;
+            }
             b'{' | b'[' | b'(' => {
                 depth += 1;
                 if depth > MAX_NESTING {
@@ -125,6 +154,7 @@ fn check_nesting(query: &str) -> Result<(), String> {
             b'}' | b']' | b')' => depth = depth.saturating_sub(1),
             _ => {}
         }
+        i += 1;
     }
     Ok(())
 }
@@ -158,6 +188,11 @@ fn bind_variables(
         let name = def.node.name.node.clone();
         let value =
             match supplied.get(name.as_str()) {
+                Some(JsonValue::Null) if !def.node.var_type.node.nullable => {
+                    return Err(format!(
+                        "Variable \"${name}\" of non-null type must not be null"
+                    ))
+                }
                 Some(v) => ConstValue::from_json(v.clone())
                     .map_err(|e| format!("Variable \"${name}\": {e}"))?,
                 None => def.node.default_value().cloned().ok_or_else(|| {
@@ -302,6 +337,34 @@ mod tests {
 
     fn p(q: &str) -> Result<Plan, String> {
         plan(q, None, &Map::new(), limits())
+    }
+
+    #[test]
+    fn nesting_guard_not_hidden_by_comment_quote() {
+        let deep = format!(
+            "# \"\n{}{}",
+            "{a ".repeat(MAX_NESTING + 5),
+            "}".repeat(MAX_NESTING + 5)
+        );
+        assert_eq!(
+            check_nesting(&deep).unwrap_err(),
+            "Query is nested too deeply"
+        );
+        let block = format!(
+            "\"\"\" a \\\"\"\" {{ \"\"\" {}",
+            "{".repeat(MAX_NESTING + 5)
+        );
+        assert!(check_nesting(&block).is_err());
+        assert!(check_nesting("{ a(s: \"{{{{\") # {{{{\n }").is_ok());
+    }
+
+    #[test]
+    fn null_rejected_for_non_null_variable() {
+        let mut vars = Map::new();
+        vars.insert("n".to_string(), JsonValue::Null);
+        let err = plan("query Q($n: Int!) { a(n: $n) }", None, &vars, limits()).unwrap_err();
+        assert!(err.contains("must not be null"), "{err}");
+        assert!(plan("query Q($n: Int) { a(n: $n) }", None, &Map::new(), limits()).is_ok());
     }
 
     #[test]

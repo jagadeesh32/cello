@@ -88,7 +88,11 @@ enum ParserState {
 
 /// Streaming multipart parser.
 pub struct StreamingMultipart {
+    /// `--boundary`
     boundary: Vec<u8>,
+    /// `\r\n--boundary`: what ends a part body (the CRLF belongs to the
+    /// delimiter, so `--boundary` text inside a body does not end it).
+    delimiter: Vec<u8>,
     state: ParserState,
     buffer: BytesMut,
     current_part: Option<MultipartPart>,
@@ -100,6 +104,7 @@ impl StreamingMultipart {
     pub fn new(boundary: &str) -> Self {
         Self {
             boundary: format!("--{boundary}").into_bytes(),
+            delimiter: format!("\r\n--{boundary}").into_bytes(),
             state: ParserState::Preamble,
             buffer: BytesMut::new(),
             current_part: None,
@@ -108,12 +113,14 @@ impl StreamingMultipart {
     }
 
     /// Create from Content-Type header.
+    /// Parses the `boundary` parameter properly (`; charset=..` after it is
+    /// not part of it); a missing or empty boundary gives `None`.
     pub fn from_content_type(content_type: &str) -> Option<Self> {
-        let boundary = content_type
-            .split("boundary=")
-            .nth(1)?
-            .trim_matches('"')
-            .to_string();
+        let (_, params) = content_type.split_once(';')?;
+        let boundary = extract_param(params, "boundary")?;
+        if boundary.is_empty() || boundary.len() > 200 {
+            return None;
+        }
         Some(Self::new(&boundary))
     }
 
@@ -139,17 +146,15 @@ impl StreamingMultipart {
                     }
                     self.state = ParserState::Body;
                 }
-                ParserState::Body => {
-                    if !self.parse_body() {
-                        break;
-                    }
-                    // After body, we either go to headers (next part) or done
-                    if self.check_final_boundary() {
+                ParserState::Body => match self.parse_body() {
+                    None => break,
+                    // The closing delimiter (`--boundary--`) ends the body.
+                    Some(true) => {
                         self.state = ParserState::Done;
                         break;
                     }
-                    self.state = ParserState::Headers;
-                }
+                    Some(false) => self.state = ParserState::Headers,
+                },
                 ParserState::Done => break,
             }
         }
@@ -212,45 +217,44 @@ impl StreamingMultipart {
         true
     }
 
-    /// Parse body for current part.
-    fn parse_body(&mut self) -> bool {
-        // Find next boundary
-        if let Some(pos) = self.find_boundary() {
-            // Data before boundary is the body
-            // Account for CRLF before boundary
-            let body_len = if pos >= 2 { pos - 2 } else { pos };
-
-            if let Some(ref mut part) = self.current_part {
-                part.data = self.buffer[..body_len].to_vec();
-            }
-
-            // Skip body + CRLF + boundary
-            self.buffer.advance(pos + self.boundary.len());
-
-            // Skip trailing CRLF or check for final boundary
-            if self.buffer.starts_with(b"--") {
-                // This is the final boundary
-                self.buffer.advance(2);
-            } else if self.buffer.starts_with(b"\r\n") {
-                self.buffer.advance(2);
-            }
-
-            // Save the part
-            if let Some(part) = self.current_part.take() {
-                self.parts.push(part);
-            }
-
-            return true;
+    /// Parse body for current part. `None` until the next delimiter has
+    /// arrived; otherwise `Some(final)`, where `final` marks the closing
+    /// delimiter (`--boundary--`).
+    fn parse_body(&mut self) -> Option<bool> {
+        let pos = find(&self.buffer, &self.delimiter)?;
+        let after = pos + self.delimiter.len();
+        // Need the two bytes after the delimiter (`--` or CRLF) to decide.
+        if self.buffer.len() < after + 2 {
+            return None;
         }
-
-        false
+        if let Some(mut part) = self.current_part.take() {
+            part.data = self.buffer[..pos].to_vec();
+            self.parts.push(part);
+        }
+        let is_final = &self.buffer[after..after + 2] == b"--";
+        self.buffer.advance(after);
+        if is_final {
+            // Leave `--` in place for check_final_boundary(); the epilogue
+            // after it is ignored.
+            return Some(true);
+        }
+        // Transport padding then CRLF before the next part's headers.
+        while self
+            .buffer
+            .first()
+            .is_some_and(|b| *b == b' ' || *b == b'\t')
+        {
+            self.buffer.advance(1);
+        }
+        if self.buffer.starts_with(b"\r\n") {
+            self.buffer.advance(2);
+        }
+        Some(false)
     }
 
     /// Find boundary position in buffer.
     fn find_boundary(&self) -> Option<usize> {
-        self.buffer
-            .windows(self.boundary.len())
-            .position(|w| w == self.boundary.as_slice())
+        find(&self.buffer, &self.boundary)
     }
 
     /// Find end of headers (CRLF CRLF).
@@ -259,6 +263,7 @@ impl StreamingMultipart {
     }
 
     /// Check for final boundary.
+    #[allow(dead_code)]
     fn check_final_boundary(&self) -> bool {
         self.buffer.starts_with(b"--")
     }
@@ -294,27 +299,76 @@ impl StreamingMultipart {
     }
 }
 
-/// Extract parameter from header value.
-fn extract_param(value: &str, param: &str) -> Option<String> {
-    let search = format!("{param}=");
-    value.find(&search).map(|pos| {
-        let start = pos + search.len();
-        let remaining = &value[start..];
+/// Position of `needle` in `haystack` (`None` for an empty needle, which
+/// `slice::windows(0)` would panic on).
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
 
-        if remaining.starts_with('"') {
-            // Quoted value
-            remaining[1..]
-                .find('"')
-                .map(|end| remaining[1..end + 1].to_string())
-                .unwrap_or_default()
-        } else {
-            // Unquoted value
-            remaining
-                .find(|c: char| c == ';' || c.is_whitespace())
-                .map(|end| remaining[..end].to_string())
-                .unwrap_or_else(|| remaining.to_string())
+/// Extract a parameter from a header value such as
+/// `form-data; name="a"; filename="b.txt"`. Parameters are split on `;`
+/// outside quotes and matched by their exact (case-insensitive) name, so
+/// `name` never matches inside `filename=`. Quoted values may contain `;` and
+/// backslash-escaped characters.
+fn extract_param(value: &str, param: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Parameter name up to `=` or `;`.
+        let start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b';' {
+            i += 1;
         }
-    })
+        let key = value[start..i].trim();
+        if i >= bytes.len() || bytes[i] == b';' {
+            i += 1;
+            continue;
+        }
+        i += 1; // '='
+        while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut out = String::new();
+            let mut chars = value[i..].char_indices();
+            let mut end = value.len();
+            while let Some((off, c)) = chars.next() {
+                match c {
+                    '\\' => {
+                        if let Some((_, n)) = chars.next() {
+                            out.push(n);
+                        }
+                    }
+                    '"' => {
+                        end = i + off + 1;
+                        break;
+                    }
+                    c => out.push(c),
+                }
+            }
+            i = end;
+            // Skip to the next ';'.
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            out
+        } else {
+            let vstart = i;
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            value[vstart..i].trim().to_string()
+        };
+        i += 1; // ';'
+        if key.eq_ignore_ascii_case(param) {
+            return Some(val);
+        }
+    }
+    None
 }
 
 // ============================================================================
@@ -364,9 +418,7 @@ impl StreamingPartReader {
     }
 
     fn find_boundary(&self) -> Option<usize> {
-        self.buffer
-            .windows(self.boundary.len())
-            .position(|w| w == self.boundary.as_slice())
+        find(&self.buffer, &self.boundary)
     }
 
     /// Check if reading is complete.
@@ -458,6 +510,48 @@ mod tests {
         assert!(file.is_file());
         assert_eq!(file.filename, Some("test.txt".to_string()));
         assert_eq!(file.as_str().unwrap(), "file content");
+    }
+
+    #[test]
+    fn test_extract_param_exact_names() {
+        let value = r#"form-data; filename="a.txt"; name="real""#;
+        assert_eq!(extract_param(value, "name"), Some("real".to_string()));
+        let value = r#"form-data; filename="x;name=evil.txt""#;
+        assert_eq!(extract_param(value, "name"), None);
+        assert_eq!(
+            extract_param(value, "filename"),
+            Some("x;name=evil.txt".to_string())
+        );
+        assert_eq!(
+            extract_param(r#"a; NAME="q\"x""#, "name"),
+            Some("q\"x".to_string())
+        );
+    }
+
+    #[test]
+    fn test_boundary_param_and_empty() {
+        let p = StreamingMultipart::from_content_type(
+            "multipart/form-data; boundary=abc; charset=utf-8",
+        )
+        .unwrap();
+        assert_eq!(p.boundary, b"--abc");
+        assert!(StreamingMultipart::from_content_type("multipart/form-data; boundary=").is_none());
+        assert!(StreamingMultipart::from_content_type("multipart/form-data").is_none());
+        // An empty boundary must not panic in `windows(0)`.
+        let mut r = StreamingPartReader::new(b"");
+        assert!(r.feed(b"data").is_some() || !r.is_done());
+    }
+
+    #[test]
+    fn test_streaming_multipart_split_feed_and_body_dashes() {
+        let body = "--b\r\nContent-Disposition: form-data; name=\"f\"\r\n\r\nx --b y\r\n--b--\r\n";
+        let mut parser = StreamingMultipart::new("b");
+        for chunk in body.as_bytes().chunks(3) {
+            parser.feed(chunk);
+        }
+        assert!(parser.is_complete());
+        assert_eq!(parser.parts().len(), 1);
+        assert_eq!(parser.get("f").unwrap().as_str().unwrap(), "x --b y");
     }
 
     #[test]

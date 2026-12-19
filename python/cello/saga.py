@@ -70,6 +70,8 @@ Example:
         return {"error": "Order saga failed", "details": status}
 """
 
+import asyncio
+import copy
 import inspect
 import time
 import uuid
@@ -144,6 +146,10 @@ class SagaError(Exception):
         )
 
 
+class SagaStepTimeout(TimeoutError):
+    """A saga step's async action exceeded its ``timeout``."""
+
+
 class SagaStep:
     """
     Represents a single step in a saga with an action and optional
@@ -157,7 +163,10 @@ class SagaStep:
         name: Human-readable name of the step.
         action: Async callable that performs the step's work.
         compensate: Optional async callable to undo the step's work.
-        timeout: Optional timeout in seconds for the step.
+        timeout: Optional timeout in seconds for the step's async action
+            (enforced with ``asyncio.wait_for``; the step then fails with
+            :class:`SagaStepTimeout` and earlier steps are compensated). A
+            synchronous action cannot be interrupted and is not timed.
         status: Current status (one of StepStatus constants).
         result: Result data from execution, or None.
         error: Error from execution, or None.
@@ -221,10 +230,25 @@ class SagaStep:
         """
         self.status = StepStatus.RUNNING
         try:
-            if inspect.iscoroutinefunction(self.action):
-                self.result = await self.action(context)
-            else:
-                self.result = self.action(context)
+            result = self.action(context)
+            if inspect.isawaitable(result):
+                if self.timeout is not None:
+                    # ``timeout`` used to be stored and never enforced.
+                    task = asyncio.ensure_future(result)
+                    done, _ = await asyncio.wait({task}, timeout=self.timeout)
+                    if not done:
+                        task.cancel()
+                        try:
+                            await task
+                        except BaseException:
+                            pass
+                        raise SagaStepTimeout(
+                            f"step {self.name!r} did not finish within {self.timeout}s"
+                        )
+                    result = task.result()
+                else:
+                    result = await result
+            self.result = result
             self.status = StepStatus.COMPLETED
             return self.result
         except Exception as e:
@@ -254,10 +278,9 @@ class SagaStep:
 
         self.status = StepStatus.COMPENSATING
         try:
-            if inspect.iscoroutinefunction(self.compensate):
-                result = await self.compensate(context)
-            else:
-                result = self.compensate(context)
+            result = self.compensate(context)
+            if inspect.isawaitable(result):
+                result = await result
             self.status = StepStatus.COMPENSATED
             return result
         except Exception:
@@ -352,6 +375,15 @@ class Saga:
         return f"Saga(name={self.name!r}, steps={len(self.steps)})"
 
 
+def _fresh_step(step: "SagaStep") -> "SagaStep":
+    """A shallow copy of ``step`` with its run state reset."""
+    clone = copy.copy(step)
+    clone.status = StepStatus.PENDING
+    clone.result = None
+    clone.error = None
+    return clone
+
+
 class SagaExecution:
     """
     Manages the execution of a saga instance.
@@ -385,9 +417,13 @@ class SagaExecution:
         self.id: str = str(uuid.uuid4())
         self.saga_name: str = saga.name
         self._saga: Saga = saga
+        # Each execution runs its own copies of the steps: the saga's
+        # SagaStep objects are shared by every execution, so concurrent runs
+        # used to overwrite each other's status / result / error.
+        self.step_instances: List[SagaStep] = [_fresh_step(s) for s in saga.get_steps()]
         self.steps: List[Dict[str, Any]] = [
             {"name": step.name, "status": StepStatus.PENDING}
-            for step in saga.get_steps()
+            for step in self.step_instances
         ]
         self.status: str = StepStatus.PENDING
         self.started_at: Optional[float] = None
@@ -425,8 +461,8 @@ class SagaExecution:
 
         self.status = StepStatus.RUNNING
         self.started_at = time.time()
-        completed_steps: List[SagaStep] = []
-        saga_steps = self._saga.get_steps()
+        completed_steps: List[int] = []
+        saga_steps = self.step_instances
 
         try:
             for i, step in enumerate(saga_steps):
@@ -434,15 +470,14 @@ class SagaExecution:
                 try:
                     await step.execute(context)
                     self.steps[i]["status"] = StepStatus.COMPLETED
-                    completed_steps.append(step)
+                    completed_steps.append(i)
                 except Exception as e:
                     self.steps[i]["status"] = StepStatus.FAILED
                     self.steps[i]["error"] = str(e)
 
                     # Compensate completed steps in reverse order
-                    for j in range(len(completed_steps) - 1, -1, -1):
-                        comp_step = completed_steps[j]
-                        comp_index = saga_steps.index(comp_step)
+                    for comp_index in reversed(completed_steps):
+                        comp_step = saga_steps[comp_index]
                         self.steps[comp_index]["status"] = StepStatus.COMPENSATING
                         try:
                             await comp_step.compensate_step(context)

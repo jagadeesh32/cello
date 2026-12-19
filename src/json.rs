@@ -25,6 +25,41 @@ const QUERYSET_HERE: &str = "a QuerySet can only be serialized as (part of) a ha
      value, where Cello runs it after the handler returns; here, use `await qs.json()` \
      (pre-serialized rows) or `await qs` (model instances)";
 
+/// Deepest list/dict nesting the Python→JSON converters accept. A cyclic
+/// container (`a = []; a.append(a)`) or absurd nesting would otherwise
+/// overflow the native stack and crash the whole worker process.
+const MAX_DEPTH: u32 = 256;
+
+thread_local! {
+    static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// One level of container nesting; released on drop.
+struct DepthGuard;
+
+impl DepthGuard {
+    #[inline]
+    fn enter() -> Result<Self, String> {
+        DEPTH.with(|d| {
+            let n = d.get();
+            if n >= MAX_DEPTH {
+                return Err(format!(
+                    "value nested more than {MAX_DEPTH} levels deep (circular reference?)"
+                ));
+            }
+            d.set(n + 1);
+            Ok(DepthGuard)
+        })
+    }
+}
+
+impl Drop for DepthGuard {
+    #[inline]
+    fn drop(&mut self) {
+        DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 /// Parse JSON string to serde_json::Value.
 /// Uses SIMD acceleration on x86_64 and aarch64 (NEON), falls back to serde_json
 /// on other architectures for maximum cross-platform compatibility.
@@ -126,6 +161,7 @@ pub fn python_to_json(py: Python<'_>, obj: &PyAny) -> Result<serde_json::Value, 
 
     // Handle list
     if let Ok(list) = obj.downcast::<PyList>() {
+        let _depth = DepthGuard::enter()?;
         // PERF: Pre-allocate vec with known capacity
         let mut items = Vec::with_capacity(list.len());
         for item in list.iter() {
@@ -136,6 +172,7 @@ pub fn python_to_json(py: Python<'_>, obj: &PyAny) -> Result<serde_json::Value, 
 
     // Handle dict
     if let Ok(dict) = obj.downcast::<PyDict>() {
+        let _depth = DepthGuard::enter()?;
         // PERF: Pre-allocate map with known capacity
         let mut map = serde_json::Map::with_capacity(dict.len());
         for (key, value) in dict.iter() {
@@ -150,6 +187,7 @@ pub fn python_to_json(py: Python<'_>, obj: &PyAny) -> Result<serde_json::Value, 
 
     // Handle tuple
     if let Ok(tuple) = obj.downcast::<PyTuple>() {
+        let _depth = DepthGuard::enter()?;
         // PERF: Pre-allocate vec with known capacity
         let mut items = Vec::with_capacity(tuple.len());
         for item in tuple.iter() {
@@ -171,9 +209,10 @@ pub fn python_to_json(py: Python<'_>, obj: &PyAny) -> Result<serde_json::Value, 
         OrmKind::Other => {}
     }
 
-    // Handle Response object - check by class name
-    let class_name = obj.get_type().name().unwrap_or("");
-    if class_name == "Response" {
+    // Handle a Cello `Response` object. Matched by type, not by class name:
+    // any user class called `Response` (e.g. `requests.Response`) used to be
+    // turned into an empty 200.
+    if obj.is_instance_of::<crate::response::Response>() {
         let mut response_obj = serde_json::Map::new();
         response_obj.insert(
             "__cello_response__".to_string(),
@@ -431,6 +470,7 @@ fn write_json_seq<'py>(
     buf: &mut Vec<u8>,
     holes: &mut Holes,
 ) -> Result<(), String> {
+    let _depth = DepthGuard::enter()?;
     buf.push(b'[');
     for (i, item) in items.enumerate() {
         if i > 0 {
@@ -448,6 +488,7 @@ fn write_json_dict(
     buf: &mut Vec<u8>,
     holes: &mut Holes,
 ) -> Result<(), String> {
+    let _depth = DepthGuard::enter()?;
     buf.push(b'{');
     let mut first = true;
     for (key, value) in dict.iter() {
@@ -510,6 +551,9 @@ pub fn json_to_python(py: Python<'_>, value: &serde_json::Value) -> PyResult<PyO
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
                 Ok(i.into_py(py))
+            } else if let Some(u) = n.as_u64() {
+                // Above i64::MAX: exact, not a lossy float.
+                Ok(u.into_py(py))
             } else if let Some(f) = n.as_f64() {
                 Ok(f.into_py(py))
             } else {
@@ -537,6 +581,26 @@ pub fn json_to_python(py: Python<'_>, value: &serde_json::Value) -> PyResult<PyO
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_u64_and_foreign_response_class() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let v: serde_json::Value = serde_json::from_str("18446744073709551615").unwrap();
+            let obj = json_to_python(py, &v).unwrap();
+            assert_eq!(obj.extract::<u64>(py).unwrap(), u64::MAX);
+
+            let ns = pyo3::types::PyDict::new(py);
+            py.run(
+                "class Response:\n    status = 201\nr = Response()",
+                None,
+                Some(ns),
+            )
+            .unwrap();
+            let r = ns.get_item("r").unwrap().unwrap();
+            assert!(python_to_json(py, r).is_err());
+        });
+    }
 
     #[test]
     fn test_parse_json() {

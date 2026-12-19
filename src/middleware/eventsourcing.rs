@@ -436,10 +436,16 @@ impl EventStore for InMemoryEventStore {
         expected_version: u64,
     ) -> Result<(), EventSourcingError> {
         let mut store = self.events.write();
-        let aggregate_events = store.entry(aggregate_id.to_string()).or_default();
 
-        // Check for concurrency conflicts.
-        let current_version = aggregate_events.last().map(|e| e.version).unwrap_or(0);
+        // Check for concurrency conflicts before touching the map: creating
+        // the entry first left an empty "phantom" aggregate behind on a
+        // conflict (or an empty append), which then read as existing.
+        let existing_len = store.get(aggregate_id).map_or(0, Vec::len);
+        let current_version = store
+            .get(aggregate_id)
+            .and_then(|evts| evts.last())
+            .map(|e| e.version)
+            .unwrap_or(0);
         if current_version != expected_version {
             return Err(EventSourcingError::ConcurrencyConflict {
                 aggregate_id: aggregate_id.to_string(),
@@ -447,15 +453,19 @@ impl EventStore for InMemoryEventStore {
                 actual: current_version,
             });
         }
+        if events.is_empty() {
+            return Ok(());
+        }
 
         // Check max events per aggregate.
-        if aggregate_events.len() + events.len() > self.config.max_events_per_aggregate {
+        if existing_len + events.len() > self.config.max_events_per_aggregate {
             return Err(EventSourcingError::StoreError(format!(
                 "Aggregate '{}' would exceed max events limit of {}",
                 aggregate_id, self.config.max_events_per_aggregate
             )));
         }
 
+        let aggregate_events = store.entry(aggregate_id.to_string()).or_default();
         for event in events {
             aggregate_events.push(event.clone());
             self.metrics.record_event_appended();
@@ -487,11 +497,14 @@ impl EventStore for InMemoryEventStore {
                         .as_secs(),
                 };
 
-                drop(store); // Release events lock before acquiring snapshots lock.
-                self.snapshots
-                    .write()
-                    .insert(aggregate_id.to_string(), snapshot);
-                self.metrics.record_snapshot_created();
+                // Lock order events -> snapshots (as in `stats`). Releasing
+                // the events lock first let a concurrent append store a newer
+                // snapshot that this older one then overwrote; the version
+                // check keeps the newest regardless.
+                if store_newer_snapshot(&mut self.snapshots.write(), snapshot) {
+                    self.metrics.record_snapshot_created();
+                }
+                drop(store);
             }
         }
 
@@ -526,11 +539,23 @@ impl EventStore for InMemoryEventStore {
     }
 
     fn save_snapshot(&self, snapshot: &Snapshot) -> Result<(), EventSourcingError> {
-        self.snapshots
-            .write()
-            .insert(snapshot.aggregate_id.clone(), snapshot.clone());
-        self.metrics.record_snapshot_created();
+        if store_newer_snapshot(&mut self.snapshots.write(), snapshot.clone()) {
+            self.metrics.record_snapshot_created();
+        }
         Ok(())
+    }
+}
+
+/// Keep `snapshot` unless a snapshot of a later version is already stored
+/// (a stale snapshot must never replace a newer one). Returns whether it was
+/// stored.
+fn store_newer_snapshot(snapshots: &mut HashMap<String, Snapshot>, snapshot: Snapshot) -> bool {
+    match snapshots.get(&snapshot.aggregate_id) {
+        Some(existing) if existing.version > snapshot.version => false,
+        _ => {
+            snapshots.insert(snapshot.aggregate_id.clone(), snapshot);
+            true
+        }
     }
 }
 
@@ -986,6 +1011,33 @@ mod tests {
             ),
             "Snapshot error: corrupt data"
         );
+    }
+
+    #[test]
+    fn conflict_leaves_no_phantom_aggregate() {
+        let store = InMemoryEventStore::new();
+        let e = Event::new("a", "created", serde_json::json!({}), 1);
+        assert!(store.append_events("a", &[e], 5).is_err());
+        assert!(matches!(
+            store.get_events("a", None),
+            Err(EventSourcingError::AggregateNotFound(_))
+        ));
+        assert!(store.append_events("b", &[], 0).is_ok());
+        assert_eq!(store.total_aggregates(), 0);
+    }
+
+    #[test]
+    fn stale_snapshot_never_replaces_newer() {
+        let store = InMemoryEventStore::new();
+        let snap = |v| Snapshot {
+            aggregate_id: "a".into(),
+            version: v,
+            state: serde_json::json!({}),
+            timestamp: 0,
+        };
+        store.save_snapshot(&snap(10)).unwrap();
+        store.save_snapshot(&snap(5)).unwrap();
+        assert_eq!(store.get_snapshot("a").unwrap().unwrap().version, 10);
     }
 
     // ---------- EventSourcingStats Tests ----------

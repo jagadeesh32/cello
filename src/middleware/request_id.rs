@@ -205,10 +205,15 @@ impl Default for RequestIdMiddleware {
 impl Middleware for RequestIdMiddleware {
     fn before(&self, request: &mut Request) -> MiddlewareResult {
         // Try to get existing request ID if trusted
+        // An incoming ID is only taken when it is a plausible ID: it ends
+        // up in logs and response headers, so empty, oversized or
+        // log-forging values (spaces, quotes, control characters) are
+        // replaced with a generated one.
         let request_id = if self.trust_incoming {
             request
                 .headers
                 .get(&self.incoming_header.to_lowercase())
+                .filter(|id| is_valid_request_id(id))
                 .cloned()
         } else {
             None
@@ -239,7 +244,9 @@ impl Middleware for RequestIdMiddleware {
     }
 
     fn priority(&self) -> i32 {
-        -150 // Run very early, before logging
+        // Before logging (-200), so the ID exists for everything after it.
+        // (It was -150, which ran *after* the logging middleware.)
+        -250
     }
 
     fn name(&self) -> &str {
@@ -250,6 +257,19 @@ impl Middleware for RequestIdMiddleware {
 // ============================================================================
 // Helper Functions
 // ============================================================================
+
+/// Longest incoming request ID accepted.
+pub const MAX_REQUEST_ID_LEN: usize = 128;
+
+/// Whether an incoming request ID is acceptable: 1..=128 characters of
+/// `A-Z a-z 0-9 - _ . : + / = @`.
+pub fn is_valid_request_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_REQUEST_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.:+/=@".contains(&b))
+}
 
 /// Get request ID from request context.
 pub fn get_request_id(request: &Request) -> Option<String> {
@@ -272,6 +292,7 @@ pub fn get_request_id_with_key(request: &Request, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::middleware::LoggingMiddleware;
 
     #[test]
     fn test_generate_uuid() {
@@ -321,6 +342,26 @@ mod tests {
 
         let prefixed = IdFormat::PrefixedUuid("req".to_string()).generate();
         assert!(prefixed.starts_with("req_"));
+    }
+
+    #[test]
+    fn incoming_ids_are_validated() {
+        let mw = RequestIdMiddleware::new().trust_incoming(true);
+        let long = "a".repeat(129);
+        for bad in ["", " ", "abc def", "x\"y", "a\tb", long.as_str()] {
+            let mut r = Request::new("GET", "/");
+            r.headers.insert("x-request-id".into(), bad.into());
+            mw.before(&mut r).unwrap();
+            let id = r.context["request_id"].as_str().unwrap();
+            assert_ne!(id, bad);
+            assert_eq!(id.len(), 36, "replaced by a UUID");
+        }
+        let mut r = Request::new("GET", "/");
+        r.headers
+            .insert("x-request-id".into(), "trace-01:abc.DEF_9".into());
+        mw.before(&mut r).unwrap();
+        assert_eq!(r.context["request_id"], "trace-01:abc.DEF_9");
+        assert!(mw.priority() < LoggingMiddleware::new().priority());
     }
 
     #[test]

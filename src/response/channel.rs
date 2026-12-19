@@ -10,10 +10,12 @@
 //!   `await writer.send(..)` waits until there is room.
 //! * When the client disconnects, the body (and with it the receiver) is
 //!   dropped and `send` resolves to `False`, so the producer can stop.
-//! * Closing the writer (or dropping it) ends the body.
+//! * Closing the writer (or dropping it) ends the body, also while another
+//!   task is blocked in `send` (that send resolves to `False`).
 
 use std::fmt;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
@@ -22,7 +24,7 @@ use hyper::body::{Body, Frame};
 use parking_lot::Mutex;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyString};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 /// The receiving half, held by the response until the server takes it.
 /// Shared (`Arc`) because `Response` is `Clone`; only one clone can take it.
@@ -44,10 +46,13 @@ impl fmt::Debug for ChannelSlot {
 
 /// Make a bounded channel: the writer for Python and the slot for the response.
 pub fn channel(capacity: usize) -> (StreamWriter, ChannelSlot) {
-    let (tx, rx) = mpsc::channel(capacity.max(1));
+    // Tokio panics on capacities above `usize::MAX >> 3`; anything past a few
+    // thousand chunks defeats backpressure anyway.
+    let (tx, rx) = mpsc::channel(capacity.clamp(1, 65_536));
     (
         StreamWriter {
             tx: Arc::new(Mutex::new(Some(tx))),
+            cancel: Arc::new(Cancel::default()),
         },
         ChannelSlot(Arc::new(Mutex::new(Some(rx)))),
     )
@@ -72,6 +77,38 @@ pub fn channel(capacity: usize) -> (StreamWriter, ChannelSlot) {
 #[pyclass(name = "StreamWriter")]
 pub struct StreamWriter {
     tx: Arc<Mutex<Option<mpsc::Sender<Bytes>>>>,
+    cancel: Arc<Cancel>,
+}
+
+/// Set by `close()`. Sends blocked on a full channel each hold a clone of the
+/// sender, which would keep the body open; they wake on this and give up.
+#[derive(Default)]
+struct Cancel {
+    closed: AtomicBool,
+    notify: Notify,
+}
+
+impl Cancel {
+    fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+}
+
+/// Queue one chunk, giving up (and dropping the sender) when the writer is
+/// closed meanwhile. `true` once queued.
+async fn send_chunk(tx: Option<mpsc::Sender<Bytes>>, cancel: Arc<Cancel>, chunk: Bytes) -> bool {
+    let Some(tx) = tx else { return false };
+    // Register before checking the flag so a close() in between is not missed
+    // (a `Notified` receives `notify_waiters` from the moment it is created).
+    let cancelled = cancel.notify.notified();
+    if cancel.closed.load(Ordering::SeqCst) {
+        return false;
+    }
+    tokio::select! {
+        r = tx.send(chunk) => r.is_ok(),
+        _ = cancelled => false,
+    }
 }
 
 #[pymethods]
@@ -90,17 +127,18 @@ impl StreamWriter {
             ));
         };
         let tx = self.tx.lock().clone();
-        crate::async_bridge::future_into_py(py, async move {
-            Ok(match tx {
-                Some(tx) => tx.send(chunk).await.is_ok(),
-                None => false,
-            })
-        })
+        let cancel = self.cancel.clone();
+        crate::async_bridge::future_into_py(
+            py,
+            async move { Ok(send_chunk(tx, cancel, chunk).await) },
+        )
     }
 
-    /// End the stream. Further `send` calls resolve to `False`.
+    /// End the stream. Further `send` calls, and any still waiting for room,
+    /// resolve to `False`. Chunks already queued are still delivered.
     fn close(&self) {
         self.tx.lock().take();
+        self.cancel.close();
     }
 
     /// `True` once the writer is closed or the client has disconnected.
@@ -164,6 +202,31 @@ mod tests {
         let clone = slot.clone();
         assert!(slot.take().is_some());
         assert!(clone.take().is_none());
+    }
+
+    #[tokio::test]
+    async fn close_ends_the_body_while_a_send_is_blocked() {
+        let (writer, slot) = channel(1);
+        let tx = writer.tx.lock().clone();
+        assert!(send_chunk(tx.clone(), writer.cancel.clone(), Bytes::from_static(b"a")).await);
+        // The channel is full: this send waits for room, holding a sender.
+        let blocked = tokio::spawn(send_chunk(
+            tx,
+            writer.cancel.clone(),
+            Bytes::from_static(b"b"),
+        ));
+        tokio::task::yield_now().await;
+        writer.close();
+        assert!(!blocked.await.unwrap());
+        let body = ChannelBody::new(slot.take().unwrap());
+        let collected = tokio::time::timeout(std::time::Duration::from_secs(2), body.collect())
+            .await
+            .expect("body did not end after close()")
+            .unwrap()
+            .to_bytes();
+        assert_eq!(&collected[..], b"a");
+        let late = writer.tx.lock().clone();
+        assert!(!send_chunk(late, writer.cancel.clone(), Bytes::from_static(b"c")).await);
     }
 
     #[tokio::test]

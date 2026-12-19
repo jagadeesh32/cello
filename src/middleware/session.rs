@@ -35,6 +35,10 @@ pub struct SessionData {
     pub created_at: u64,
     /// Last accessed time (Unix timestamp)
     pub last_accessed: u64,
+    /// When the session cookie was last (re)sent (Unix timestamp; 0 =
+    /// unknown). Used to refresh the browser's `Max-Age` under sliding expiry.
+    #[serde(default, rename = "__cello_cookie_at")]
+    pub cookie_set_at: u64,
     /// Whether session has been modified
     #[serde(skip)]
     pub modified: bool,
@@ -52,6 +56,7 @@ impl SessionData {
             data: HashMap::new(),
             created_at: now,
             last_accessed: now,
+            cookie_set_at: 0,
             modified: false,
         }
     }
@@ -278,8 +283,16 @@ impl SessionStore for InMemorySessionStore {
     }
 
     fn touch(&self, id: &str, ttl: Duration) {
-        if let Some(entry) = self.sessions.write().get_mut(id) {
-            entry.expires_at = Instant::now() + ttl;
+        let now = Instant::now();
+        let mut sessions = self.sessions.write();
+        match sessions.get_mut(id) {
+            // An expired entry that no sweep has removed yet must stay dead:
+            // extending it would revive a session `get` already refused.
+            Some(entry) if entry.expires_at <= now => {
+                sessions.remove(id);
+            }
+            Some(entry) => entry.expires_at = now + ttl,
+            None => {}
         }
     }
 
@@ -427,6 +440,13 @@ impl CookieConfig {
             "{}=; Path={}; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
             self.name, self.path
         );
+
+        // A browser only replaces a cookie with the same name, path *and*
+        // domain: without the Domain attribute a domain-scoped session cookie
+        // survives logout.
+        if let Some(ref domain) = self.domain {
+            cookie.push_str(&format!("; Domain={domain}"));
+        }
 
         // Preserve security flags on deletion cookie to match the original cookie attributes
         if self.secure {
@@ -613,7 +633,9 @@ impl Middleware for SessionMiddleware {
             regenerate: false,
             destroyed: false,
             auth_snapshot,
+            auth_keys: self.regenerate_on_auth.then(|| Arc::clone(&self.auth_keys)),
             max_size: self.max_session_size,
+            committed: None,
         })));
 
         Ok(MiddlewareAction::Continue)
@@ -636,38 +658,69 @@ impl Middleware for SessionMiddleware {
         // Session fixation: a session that becomes authenticated gets a new id,
         // so an id planted or observed before login is worthless afterwards.
         // Covers both login (no user -> user) and a switch to another user.
-        if self.regenerate_on_auth
-            && !st.is_new
-            && self.auth_keys.iter().any(|k| st.data.contains(k))
-            && auth_values(&self.auth_keys, &st.data) != st.auth_snapshot
-        {
-            st.regenerate = true;
+        let regenerate = st.regeneration_pending();
+
+        // Decide whether the data can be saved *before* touching the store:
+        // aborting after a regeneration had already deleted the old id would
+        // log the user out.
+        if (st.modified || regenerate) && st.too_large() {
+            // Only reachable through Rust-side writes (Python writes are
+            // checked as they happen): keep the stored copy unchanged.
+            eprintln!("[cello] session exceeds max_session_size; not saved");
+            st.modified = false;
+            st.regenerate = false;
+            if !st.is_new {
+                self.store.touch(&st.id, self.session_ttl);
+            }
+            return Ok(MiddlewareAction::Continue);
         }
-        if st.regenerate && !st.is_new {
+        if regenerate && !st.is_new {
             self.store.delete(&st.id);
             st.id = self.store.generate_id();
             st.is_new = true;
             st.modified = true;
         }
 
-        if st.modified && st.too_large() {
-            // Only reachable through Rust-side writes (Python writes are
-            // checked as they happen): keep the stored copy unchanged.
-            eprintln!("[cello] session exceeds max_session_size; not saved");
-            st.modified = false;
-        }
+        let now = unix_now();
         if st.modified {
             st.data.touch();
+            if st.is_new {
+                st.data.cookie_set_at = now;
+            }
             self.store.set(&st.id, st.data.clone(), self.session_ttl);
             if st.is_new {
                 response.append_header("Set-Cookie", &self.cookie_config.build_cookie(&st.id));
             }
         } else if !st.is_new {
-            // Sliding expiry for an active, unchanged session.
-            self.store.touch(&st.id, self.session_ttl);
+            // Sliding expiry for an active, unchanged session. With a cookie
+            // `Max-Age`, the browser would still drop the cookie at its
+            // original deadline: re-send it once half of it has elapsed.
+            let refresh = self
+                .cookie_config
+                .max_age
+                .is_some_and(|age| now.saturating_sub(st.data.cookie_set_at) >= age / 2);
+            if refresh {
+                st.data.cookie_set_at = now;
+                self.store.set(&st.id, st.data.clone(), self.session_ttl);
+                response.append_header("Set-Cookie", &self.cookie_config.build_cookie(&st.id));
+            } else {
+                self.store.touch(&st.id, self.session_ttl);
+            }
         }
         // A new session nobody wrote to is neither stored nor sent: a cookieless
         // client (crawler, attacker) no longer allocates a store entry per request.
+
+        // From here on the session exists in the store under `st.id` (unless
+        // it is new and untouched): later writes go straight to the store.
+        if !st.is_new || st.modified {
+            st.is_new = false;
+            st.modified = false;
+            st.regenerate = false;
+            st.committed = Some(Committed {
+                store: Arc::clone(&self.store),
+                ttl: self.session_ttl,
+            });
+        }
 
         Ok(MiddlewareAction::Continue)
     }
@@ -701,6 +754,13 @@ pub const DEFAULT_AUTH_KEYS: &[&str] = &[
     "roles",
 ];
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 fn default_auth_keys() -> Arc<[String]> {
     DEFAULT_AUTH_KEYS.iter().map(|k| k.to_string()).collect()
 }
@@ -722,11 +782,70 @@ pub struct SessionState {
     pub destroyed: bool,
     /// Auth-key values when the request started (for `regenerate_on_auth`).
     auth_snapshot: Vec<Option<serde_json::Value>>,
+    /// The auth keys when `regenerate_on_auth` is on.
+    auth_keys: Option<Arc<[String]>>,
     /// Largest serialized size accepted (bytes, 0 = unlimited).
     pub max_size: usize,
+    /// Set once the `after` hook has saved the session and its cookie went
+    /// out. Writes after that (a tool running inside a streamed response,
+    /// a background task holding `request.session`) are written through to
+    /// the store instead of being lost.
+    committed: Option<Committed>,
+}
+
+/// Where a committed session lives.
+#[derive(Clone)]
+struct Committed {
+    store: Arc<dyn SessionStore>,
+    ttl: Duration,
+}
+
+impl std::fmt::Debug for Committed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Committed").field("ttl", &self.ttl).finish()
+    }
 }
 
 impl SessionState {
+    /// Persist a change made after the response was sent (see `committed`).
+    /// The cookie already went out, so a regeneration can no longer happen;
+    /// destroying deletes the stored session (the browser keeps a dead id).
+    fn write_through(&mut self) {
+        let Some(c) = self.committed.clone() else {
+            return;
+        };
+        if self.destroyed {
+            c.store.delete(&self.id);
+            self.committed = None;
+            return;
+        }
+        if self.modified && !self.too_large() {
+            self.data.touch();
+            c.store.set(&self.id, self.data.clone(), c.ttl);
+            self.modified = false;
+        }
+    }
+
+    /// Whether the session id will be replaced at the end of this request:
+    /// an explicit `regenerate()`, or (with `regenerate_on_auth`) a change of
+    /// an auth key on an existing session. Other middleware (CSRF) use this to
+    /// rotate their own per-session secrets together with the id.
+    pub fn regeneration_pending(&self) -> bool {
+        if self.is_new || self.destroyed {
+            return false;
+        }
+        if self.regenerate {
+            return true;
+        }
+        match &self.auth_keys {
+            Some(keys) => {
+                keys.iter().any(|k| self.data.contains(k))
+                    && auth_values(keys, &self.data) != self.auth_snapshot
+            }
+            None => false,
+        }
+    }
+
     /// Whether the data is over `max_size` once serialized.
     pub fn too_large(&self) -> bool {
         self.max_size > 0
@@ -777,6 +896,7 @@ impl PySession {
             )));
         }
         st.modified = true;
+        st.write_through();
         Ok(())
     }
 
@@ -787,6 +907,7 @@ impl PySession {
         match st.data.data.remove(key) {
             Some(v) => {
                 st.modified = true;
+                st.write_through();
                 json_to_python(py, &v)
             }
             None => Ok(default.unwrap_or_else(|| py.None())),
@@ -802,6 +923,7 @@ impl PySession {
         let mut st = self.handle.lock();
         st.data.clear();
         st.modified = true;
+        st.write_through();
     }
 
     /// Issue a fresh session id at the end of this request, keeping the data.
@@ -817,6 +939,7 @@ impl PySession {
         let mut st = self.handle.lock();
         st.destroyed = true;
         st.data.data.clear();
+        st.write_through();
     }
 
     /// Whether the session was created by this request.
@@ -841,6 +964,7 @@ impl PySession {
         match st.data.data.remove(key) {
             Some(_) => {
                 st.modified = true;
+                st.write_through();
                 Ok(())
             }
             None => Err(pyo3::exceptions::PyKeyError::new_err(key.to_string())),
@@ -903,6 +1027,79 @@ mod tests {
         assert!(store.get("s199").is_some());
     }
 
+    fn req_with_cookie(id: &str) -> Request {
+        let mut req = Request::new("GET", "/");
+        req.headers
+            .insert("cookie".to_string(), format!("session_id={id}"));
+        req
+    }
+
+    #[test]
+    fn touch_does_not_revive_expired_session() {
+        let store = InMemorySessionStore::new();
+        store.set("dead", SessionData::new(), Duration::from_millis(0));
+        std::thread::sleep(Duration::from_millis(2));
+        store.touch("dead", Duration::from_secs(60));
+        assert!(store.get("dead").is_none());
+        assert_eq!(store.count(), 0);
+    }
+
+    #[test]
+    fn regenerate_with_oversized_data_keeps_old_session() {
+        let mw = SessionMiddleware::new().max_session_size(64);
+        mw.store
+            .set("old", SessionData::new(), Duration::from_secs(60));
+        let mut req = req_with_cookie("old");
+        mw.before(&mut req).unwrap();
+        {
+            let mut st = req.session.as_ref().unwrap().lock();
+            st.data.set("blob", "x".repeat(200));
+            st.modified = true;
+            st.regenerate = true;
+        }
+        let mut resp = Response::new(200);
+        mw.after(&req, &mut resp).unwrap();
+        assert!(mw.store.get("old").is_some(), "old session must survive");
+        assert!(resp.extra_headers().is_empty());
+    }
+
+    #[test]
+    fn sliding_expiry_refreshes_cookie_max_age() {
+        let mw = SessionMiddleware::new().cookie(CookieConfig::new("session_id").max_age(100));
+        let mut data = SessionData::new();
+        data.set("k", 1);
+        data.cookie_set_at = unix_now() - 60; // past half of Max-Age
+        mw.store.set("s", data, Duration::from_secs(60));
+        let mut req = req_with_cookie("s");
+        mw.before(&mut req).unwrap();
+        let mut resp = Response::new(200);
+        mw.after(&req, &mut resp).unwrap();
+        assert!(resp
+            .extra_headers()
+            .iter()
+            .any(|(k, v)| k == "Set-Cookie" && v.contains("session_id=s")));
+
+        // Freshly refreshed: the next request only extends the store entry.
+        let mut req = req_with_cookie("s");
+        mw.before(&mut req).unwrap();
+        let mut resp = Response::new(200);
+        mw.after(&req, &mut resp).unwrap();
+        assert!(resp.extra_headers().is_empty());
+    }
+
+    #[test]
+    fn regeneration_pending_tracks_auth_keys() {
+        let mw = SessionMiddleware::new();
+        mw.store
+            .set("anon", SessionData::new(), Duration::from_secs(60));
+        let mut req = req_with_cookie("anon");
+        mw.before(&mut req).unwrap();
+        let h = req.session.clone().unwrap();
+        assert!(!h.lock().regeneration_pending());
+        h.lock().data.set("user_id", 7);
+        assert!(h.lock().regeneration_pending());
+    }
+
     #[test]
     fn oversized_session_is_detected() {
         let mut data = SessionData::new();
@@ -915,9 +1112,50 @@ mod tests {
             regenerate: false,
             destroyed: false,
             auth_snapshot: Vec::new(),
+            auth_keys: None,
             max_size: 64,
+            committed: None,
         };
         assert!(st.too_large());
+    }
+
+    #[test]
+    fn writes_after_the_response_are_written_through() {
+        // A tool running inside a streamed response writes to the session
+        // after the `after` hook already saved it.
+        let mw = SessionMiddleware::new();
+        mw.store
+            .set("s1", SessionData::new(), Duration::from_secs(60));
+        let mut req = req_with_cookie("s1");
+        mw.before(&mut req).unwrap();
+        let handle = req.session.clone().unwrap();
+        let mut resp = Response::new(200);
+        mw.after(&req, &mut resp).unwrap();
+        {
+            let mut st = handle.lock();
+            st.data.set("late", 7);
+            st.modified = true;
+            st.write_through();
+        }
+        assert_eq!(mw.store.get("s1").unwrap().get::<i64>("late"), Some(7));
+        handle.lock().destroyed = true;
+        handle.lock().write_through();
+        assert!(mw.store.get("s1").is_none());
+
+        // A new session nobody wrote to during the request has no cookie:
+        // late writes cannot be persisted and are not.
+        let mut req = Request::default();
+        mw.before(&mut req).unwrap();
+        let handle = req.session.clone().unwrap();
+        mw.after(&req, &mut Response::new(200)).unwrap();
+        let id = {
+            let mut st = handle.lock();
+            st.data.set("late", 1);
+            st.modified = true;
+            st.write_through();
+            st.id.clone()
+        };
+        assert!(mw.store.get(&id).is_none());
     }
 
     #[test]
