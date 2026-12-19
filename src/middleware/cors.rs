@@ -39,7 +39,7 @@ impl AllowedOrigins {
             AllowedOrigins::Pattern(matcher) => matcher(origin),
             // `null` is what sandboxed iframes and `file:` pages send; it is
             // shared by every such context, so it is never "the" caller.
-            AllowedOrigins::Mirror => origin != "null" && !origin.is_empty(),
+            AllowedOrigins::Mirror => !origin.eq_ignore_ascii_case("null") && !origin.is_empty(),
         }
     }
 
@@ -62,7 +62,7 @@ impl AllowedOrigins {
                 }
             }
             AllowedOrigins::Mirror => {
-                if origin != "null" && !origin.is_empty() {
+                if !origin.eq_ignore_ascii_case("null") && !origin.is_empty() {
                     Some(origin.to_string())
                 } else {
                     None
@@ -131,8 +131,12 @@ impl CorsConfig {
         self
     }
 
-    /// Allow specific origin.
+    /// Allow specific origin. `"*"` means any origin.
     pub fn allow_origin(mut self, origin: &str) -> Self {
+        if origin == "*" {
+            self.origins = AllowedOrigins::Any;
+            return self;
+        }
         match &mut self.origins {
             AllowedOrigins::List(list) => {
                 list.insert(origin.to_string());
@@ -156,7 +160,7 @@ impl CorsConfig {
             .into_iter()
             .map(|s| s.as_ref().to_string())
             .collect();
-        self.origins = AllowedOrigins::List(list);
+        self.origins = origins_from_list(list);
         self
     }
 
@@ -276,6 +280,16 @@ impl Default for CorsConfig {
     }
 }
 
+/// A literal `"*"` in an origin list means "any origin" (it would otherwise
+/// be a list entry no real Origin ever equals).
+fn origins_from_list(list: HashSet<String>) -> AllowedOrigins {
+    if list.contains("*") {
+        AllowedOrigins::Any
+    } else {
+        AllowedOrigins::List(list)
+    }
+}
+
 // ============================================================================
 // CORS Middleware
 // ============================================================================
@@ -300,12 +314,7 @@ impl CorsMiddleware {
 
     /// Set allowed origins from a list of strings.
     pub fn set_origins(&mut self, origins: Vec<String>) {
-        if origins.len() == 1 && origins[0] == "*" {
-            self.config.origins = AllowedOrigins::Any;
-        } else {
-            let list: HashSet<String> = origins.into_iter().collect();
-            self.config.origins = AllowedOrigins::List(list);
-        }
+        self.config.origins = origins_from_list(origins.into_iter().collect());
     }
 
     /// Create permissive CORS (allow all).
@@ -338,9 +347,18 @@ impl CorsMiddleware {
         // Access-Control-Allow-Origin
         // Per spec: when credentials is true, MUST NOT use wildcard "*"
         let allowed_origin = self.config.origins.header_value(&origin);
-        if let Some(ref allowed_origin) = allowed_origin {
-            response.set_header("Access-Control-Allow-Origin", allowed_origin);
-        }
+
+        // Vary header
+        response.set_header(
+            "Vary",
+            "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+        );
+
+        // A disallowed origin learns nothing about the allowed methods/headers.
+        let Some(allowed_origin) = allowed_origin else {
+            return response;
+        };
+        response.set_header("Access-Control-Allow-Origin", &allowed_origin);
 
         // Access-Control-Allow-Methods
         let methods: Vec<&String> = self.config.methods.iter().collect();
@@ -372,7 +390,7 @@ impl CorsMiddleware {
         }
 
         // Access-Control-Allow-Credentials: never alongside a wildcard origin.
-        if self.config.credentials && allowed_origin.as_deref().is_some_and(|o| o != "*") {
+        if self.config.credentials && allowed_origin != "*" {
             response.set_header("Access-Control-Allow-Credentials", "true");
         }
 
@@ -380,12 +398,6 @@ impl CorsMiddleware {
         if let Some(max_age) = self.config.max_age {
             response.set_header("Access-Control-Max-Age", &max_age.to_string());
         }
-
-        // Vary header
-        response.set_header(
-            "Vary",
-            "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
-        );
 
         response
     }
@@ -491,12 +503,26 @@ pub fn domain_matches(pattern: &str, domain: &str) -> bool {
 }
 
 /// Extract domain from origin URL.
+///
+/// Returns `None` for anything that is not a plain `scheme://host[:port]`
+/// origin: a path, query, fragment or userinfo (`https://evil.com/a.example.com`,
+/// `https://x@sub.example.com`) must not be read as the host.
 pub fn extract_domain(origin: &str) -> Option<&str> {
-    origin
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split(':')
-        .next()
+    let rest = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))?;
+    if rest.is_empty()
+        || rest
+            .bytes()
+            .any(|b| matches!(b, b'/' | b'?' | b'#' | b'@' | b'\\') || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    if rest.starts_with('[') {
+        // IPv6 literal: `[::1]:8080` -> `[::1]`
+        return rest.find(']').map(|i| &rest[..=i]);
+    }
+    rest.split(':').next().filter(|h| !h.is_empty())
 }
 
 #[cfg(test)]
@@ -563,6 +589,50 @@ mod tests {
 
         // Mirror never reflects `null`.
         assert!(!AllowedOrigins::Mirror.is_allowed("null"));
+    }
+
+    #[test]
+    fn test_mirror_refuses_null_any_case() {
+        let o = AllowedOrigins::Mirror;
+        assert!(!o.is_allowed("NULL"));
+        assert!(o.header_value("Null").is_none());
+        assert!(o.is_allowed("https://a.com"));
+    }
+
+    #[test]
+    fn test_star_origin_means_any() {
+        assert!(matches!(
+            CorsConfig::new().allow_origin("*").origins,
+            AllowedOrigins::Any
+        ));
+        assert!(matches!(
+            CorsConfig::new()
+                .allow_origins(["https://a.com", "*"])
+                .origins,
+            AllowedOrigins::Any
+        ));
+    }
+
+    #[test]
+    fn test_disallowed_preflight_has_no_cors_headers() {
+        let mw = CorsMiddleware::with_config(CorsConfig::strict().allow_origin("https://a.com"));
+        let mut req = Request::new("OPTIONS", "/x");
+        req.headers
+            .insert("origin".into(), "https://evil.com".into());
+        req.headers
+            .insert("access-control-request-method".into(), "POST".into());
+        let resp = mw.build_preflight_response(&req);
+        assert!(resp.header("Access-Control-Allow-Origin").is_none());
+        assert!(resp.header("Access-Control-Allow-Methods").is_none());
+        assert!(resp.header("Access-Control-Max-Age").is_none());
+
+        req.headers.insert("origin".into(), "https://a.com".into());
+        let resp = mw.build_preflight_response(&req);
+        assert_eq!(
+            resp.header("Access-Control-Allow-Origin"),
+            Some("https://a.com")
+        );
+        assert!(resp.header("Access-Control-Allow-Methods").is_some());
     }
 
     #[test]

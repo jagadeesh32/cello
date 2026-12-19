@@ -64,6 +64,7 @@ Example:
         await app.state.event_store.close()
 """
 
+import copy
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional
@@ -311,8 +312,15 @@ class Aggregate:
             order.load_from_events(events)
             print(order.state)
         """
-        self.state = {}
-        self.version = 0
+        events = list(events)
+        # Replay continues from the current version, so an aggregate restored
+        # from a snapshot (``load_from_snapshot``) can apply only the events
+        # recorded after it. (Resetting state/version here made snapshot +
+        # incremental replay impossible.) A stream starting at version 1 is a
+        # full replay and starts from a clean aggregate.
+        if events and events[0].version == 1 and self.version != 0:
+            self.state = {}
+            self.version = 0
 
         for event in events:
             expected_version = self.version + 1
@@ -335,6 +343,14 @@ class Aggregate:
                 handler(event)
 
             self.version = event.version
+
+    def load_from_snapshot(self, snapshot: "Snapshot") -> None:
+        """Restore ``state`` and ``version`` from ``snapshot`` (a deep copy, so
+        later events never change the stored snapshot). Follow with
+        ``load_from_events(await store.get_events(id, since_version=snapshot.version))``.
+        """
+        self.state = copy.deepcopy(snapshot.state)
+        self.version = snapshot.version
 
     def clear_uncommitted(self) -> None:
         """
@@ -404,7 +420,9 @@ class Snapshot:
         """
         self.aggregate_id: str = aggregate_id
         self.version: int = version
-        self.state: Dict[str, Any] = state
+        # A deep copy: the aggregate keeps mutating its own ``state`` after
+        # the snapshot is taken.
+        self.state: Dict[str, Any] = copy.deepcopy(state)
         self.timestamp: float = time.time()
 
     def __repr__(self) -> str:
@@ -486,6 +504,14 @@ class EventStore:
             store = await EventStore.connect(config)
         """
         store = cls(config)
+        if store.config.store_type != "memory":
+            # This class only stores events in process memory. Pretending to
+            # connect to PostgreSQL would silently lose every event on restart.
+            raise NotImplementedError(
+                f"EventStore has no {store.config.store_type!r} backend: only "
+                "EventSourcingConfig.memory() is implemented (events live in "
+                "process memory and are lost on restart)"
+            )
         store.connected = True
         return store
 
@@ -571,7 +597,7 @@ class EventStore:
         if not self.connected:
             raise RuntimeError("EventStore is not connected. Call connect() first.")
 
-        self._snapshots[snapshot.aggregate_id] = snapshot
+        self._snapshots[snapshot.aggregate_id] = copy.deepcopy(snapshot)
 
     async def get_snapshot(self, aggregate_id: str) -> Optional[Snapshot]:
         """
@@ -592,7 +618,8 @@ class EventStore:
         if not self.connected:
             raise RuntimeError("EventStore is not connected. Call connect() first.")
 
-        return self._snapshots.get(aggregate_id)
+        snap = self._snapshots.get(aggregate_id)
+        return None if snap is None else copy.deepcopy(snap)
 
     async def close(self) -> None:
         """

@@ -221,7 +221,7 @@ app.enable_telemetry(OpenTelemetryConfig(
 
 ```python
 # OpenAPI/Swagger UI
-app.enable_openapi(title="My API", version="1.4.1")
+app.enable_openapi(title="My API", version="1.5.0")
 # Adds: /docs (Swagger UI), /redoc (ReDoc), /openapi.json
 ```
 
@@ -380,7 +380,7 @@ def on_shutdown():
 ```python
 from cello import StaticFilesConfig
 
-app.enable_static_files(StaticFilesConfig("/static", "./public"))
+app.enable_static_files(StaticFilesConfig("./public", prefix="/static"))
 ```
 
 See [Static Files](../features/advanced/static-files.md) for full configuration options.
@@ -413,7 +413,7 @@ app.enable_health_checks()
 app.enable_openapi(title="My Production API", version="2.0.0")
 
 # Static files
-app.enable_static_files(StaticFilesConfig("/static", "./public"))
+app.enable_static_files(StaticFilesConfig("./public", prefix="/static"))
 
 # Routes
 @app.get("/")

@@ -189,7 +189,7 @@ pub fn parse_urlencoded(body: &[u8]) -> Result<HashMap<String, String>, String> 
         let value = parts.next().unwrap_or("");
 
         // URL decode
-        let key = urlencoding::decode(key)
+        let key = urlencoding::decode(&key.replace('+', " "))
             .map_err(|e| format!("Failed to decode key: {e}"))?
             .to_string();
         let value = urlencoding::decode(&value.replace('+', " "))
@@ -211,6 +211,13 @@ pub const DEFAULT_MAX_FORM_SIZE: usize = 50 * 1024 * 1024;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_urlencoded_plus_in_keys() {
+        let r = parse_urlencoded(b"first+name=a+b&x%2By=1").unwrap();
+        assert_eq!(r.get("first name").map(String::as_str), Some("a b"));
+        assert_eq!(r.get("x+y").map(String::as_str), Some("1"));
+    }
 
     #[test]
     fn test_uploaded_file() {

@@ -222,21 +222,24 @@ impl XmlSerializer {
     ) -> Result<(), XmlError> {
         self.write_indent(writer, depth)?;
 
-        // Collect attributes and children
-        let mut attributes: Vec<(&str, &str)> = Vec::new();
+        // Collect attributes, text/CDATA content and children. Scalar
+        // attribute values (numbers, booleans) are written as text; null and
+        // container values cannot be attributes and are skipped.
+        let mut attributes: Vec<(&str, std::borrow::Cow<'_, str>)> = Vec::new();
         let mut children: Vec<(&str, &serde_json::Value)> = Vec::new();
-        let mut text_content: Option<&str> = None;
+        let mut text_content: Option<std::borrow::Cow<'_, str>> = None;
+        let mut cdata_content: Option<std::borrow::Cow<'_, str>> = None;
 
         for (key, value) in obj {
-            if key.starts_with(&self.config.attr_prefix) {
+            if !self.config.attr_prefix.is_empty() && key.starts_with(&self.config.attr_prefix) {
                 let attr_name = &key[self.config.attr_prefix.len()..];
-                if let serde_json::Value::String(s) = value {
-                    attributes.push((attr_name, s));
+                if let Some(v) = xml_scalar(value) {
+                    attributes.push((attr_name, v));
                 }
             } else if key == &self.config.text_key {
-                if let serde_json::Value::String(s) = value {
-                    text_content = Some(s);
-                }
+                text_content = xml_scalar(value);
+            } else if key == &self.config.cdata_key {
+                cdata_content = xml_scalar(value);
             } else {
                 children.push((key.as_str(), value));
             }
@@ -245,10 +248,10 @@ impl XmlSerializer {
         // Create element with attributes
         let mut elem = BytesStart::new(name);
         for (attr_name, attr_value) in &attributes {
-            elem.push_attribute((*attr_name, *attr_value));
+            elem.push_attribute((*attr_name, attr_value.as_ref()));
         }
 
-        if children.is_empty() && text_content.is_none() {
+        if children.is_empty() && text_content.is_none() && cdata_content.is_none() {
             // Empty element
             writer
                 .write_event(Event::Empty(elem))
@@ -258,11 +261,22 @@ impl XmlSerializer {
                 .write_event(Event::Start(elem))
                 .map_err(|e| XmlError::Write(e.to_string()))?;
 
-            if let Some(text) = text_content {
+            if let Some(text) = &text_content {
                 writer
                     .write_event(Event::Text(BytesText::new(text)))
                     .map_err(|e| XmlError::Write(e.to_string()))?;
-            } else if !children.is_empty() {
+            }
+            if let Some(cdata) = &cdata_content {
+                // `]]>` cannot appear inside one CDATA section: split it.
+                for piece in split_cdata(cdata) {
+                    writer
+                        .write_event(Event::CData(quick_xml::events::BytesCData::new(piece)))
+                        .map_err(|e| XmlError::Write(e.to_string()))?;
+                }
+            }
+            // Mixed content: text first, then the child elements (they used
+            // to be dropped whenever a `#text` key was present).
+            if !children.is_empty() {
                 self.write_newline(writer)?;
                 for (child_name, child_value) in children {
                     self.write_value(writer, child_name, child_value, depth + 1)?;
@@ -303,6 +317,28 @@ impl XmlSerializer {
         }
         Ok(())
     }
+}
+
+/// A scalar JSON value as attribute/text content (`None` for null/containers).
+fn xml_scalar(v: &serde_json::Value) -> Option<std::borrow::Cow<'_, str>> {
+    match v {
+        serde_json::Value::String(s) => Some(std::borrow::Cow::Borrowed(s.as_str())),
+        serde_json::Value::Number(n) => Some(std::borrow::Cow::Owned(n.to_string())),
+        serde_json::Value::Bool(b) => Some(std::borrow::Cow::Owned(b.to_string())),
+        _ => None,
+    }
+}
+
+/// Split CDATA text so no piece contains `]]>` (`a]]>b` → `a]]`, `>b`).
+fn split_cdata(text: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut rest = text;
+    while let Some(pos) = rest.find("]]>") {
+        pieces.push(&rest[..pos + 2]);
+        rest = &rest[pos + 2..];
+    }
+    pieces.push(rest);
+    pieces
 }
 
 impl Default for XmlSerializer {
@@ -374,7 +410,7 @@ impl std::error::Error for XmlError {}
 
 /// Convert Python object to XML string.
 pub fn python_to_xml(py: Python<'_>, obj: &PyAny, root_name: &str) -> Result<String, String> {
-    let json_value = python_to_json_value(py, obj)?;
+    let json_value = python_to_json_value(py, obj, 0)?;
     let config = XmlConfig::new().root(root_name);
     let serializer = XmlSerializer::with_config(config);
     serializer
@@ -382,8 +418,21 @@ pub fn python_to_xml(py: Python<'_>, obj: &PyAny, root_name: &str) -> Result<Str
         .map_err(|e| e.to_string())
 }
 
+/// Deepest nesting converted; deeper (or cyclic) data is an error instead of
+/// a stack overflow. Matches the JSON serializer's limit.
+const MAX_XML_DEPTH: usize = 256;
+
 /// Convert Python object to JSON value.
-fn python_to_json_value(py: Python<'_>, obj: &PyAny) -> Result<serde_json::Value, String> {
+fn python_to_json_value(
+    py: Python<'_>,
+    obj: &PyAny,
+    depth: usize,
+) -> Result<serde_json::Value, String> {
+    if depth > MAX_XML_DEPTH {
+        return Err(format!(
+            "Cannot convert to XML: nesting deeper than {MAX_XML_DEPTH} levels (cyclic data?)"
+        ));
+    }
     if obj.is_none() {
         return Ok(serde_json::Value::Null);
     }
@@ -396,6 +445,13 @@ fn python_to_json_value(py: Python<'_>, obj: &PyAny) -> Result<serde_json::Value
         if let Ok(n) = i.extract::<i64>() {
             return Ok(serde_json::Value::Number(n.into()));
         }
+        if let Ok(n) = i.extract::<u64>() {
+            return Ok(serde_json::Value::Number(n.into()));
+        }
+        // Wider than 64 bits: XML is text, keep every digit.
+        return Ok(serde_json::Value::String(
+            i.str().map_err(|e| e.to_string())?.to_string(),
+        ));
     }
 
     if let Ok(f) = obj.downcast::<PyFloat>() {
@@ -413,7 +469,7 @@ fn python_to_json_value(py: Python<'_>, obj: &PyAny) -> Result<serde_json::Value
     if let Ok(list) = obj.downcast::<PyList>() {
         let mut arr = Vec::new();
         for item in list.iter() {
-            arr.push(python_to_json_value(py, item)?);
+            arr.push(python_to_json_value(py, item, depth + 1)?);
         }
         return Ok(serde_json::Value::Array(arr));
     }
@@ -424,14 +480,14 @@ fn python_to_json_value(py: Python<'_>, obj: &PyAny) -> Result<serde_json::Value
             let key_str = key
                 .extract::<String>()
                 .map_err(|_| "Dict keys must be strings")?;
-            map.insert(key_str, python_to_json_value(py, value)?);
+            map.insert(key_str, python_to_json_value(py, value, depth + 1)?);
         }
         return Ok(serde_json::Value::Object(map));
     }
 
     // Try to convert using Python's __dict__
     if let Ok(dict) = obj.getattr("__dict__") {
-        return python_to_json_value(py, dict);
+        return python_to_json_value(py, dict, depth + 1);
     }
 
     Err(format!(
@@ -489,6 +545,38 @@ mod tests {
         let xml = serializer.serialize_json(&json).unwrap();
         assert!(xml.contains("id=\"123\""));
         assert!(xml.contains("type=\"test\""));
+    }
+
+    #[test]
+    fn test_xml_cdata_mixed_and_scalar_attrs() {
+        let serializer = XmlSerializer::with_config(XmlConfig::new().root("r").no_indent());
+        let json = serde_json::json!({
+            "@id": 7, "@ok": true, "@skip": null,
+            "#text": "hi",
+            "#cdata": "a]]>b<",
+            "child": "c"
+        });
+        let xml = serializer.serialize_json(&json).unwrap();
+        assert!(xml.contains("id=\"7\""), "{xml}");
+        assert!(xml.contains("ok=\"true\""), "{xml}");
+        assert!(!xml.contains("skip"), "{xml}");
+        assert!(xml.contains("hi"), "{xml}");
+        assert!(xml.contains("<![CDATA[a]]]]><![CDATA[>b<]]>"), "{xml}");
+        assert!(xml.contains("<child>c</child>"), "{xml}");
+    }
+
+    #[test]
+    fn test_python_to_xml_cycle_is_error() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let d = PyDict::new(py);
+            d.set_item("self", d).unwrap();
+            let err = python_to_xml(py, d, "root").unwrap_err();
+            assert!(err.contains("nesting"), "{err}");
+            let big: &PyAny = py.eval("2**70", None, None).unwrap();
+            let xml = python_to_xml(py, big, "n").unwrap();
+            assert!(xml.contains("1180591620717411303424"), "{xml}");
+        });
     }
 
     #[test]

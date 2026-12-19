@@ -219,7 +219,11 @@ pub fn parse_size_string(s: &str) -> Option<usize> {
         return None;
     };
 
-    num.trim().parse::<usize>().ok().map(|n| n * unit)
+    // `checked_mul`: "99999999999gb" is None, not a wrapped/overflow panic.
+    num.trim()
+        .parse::<usize>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
 }
 
 /// Per-route timeout overrides.
@@ -375,14 +379,13 @@ impl ConnectionTracker {
         }
 
         // Check per-IP connections
-        let ip_count = self
+        let ip_current = self
             .connections_per_ip
             .entry(ip.to_string())
-            .or_insert_with(|| AtomicUsize::new(0));
-        let ip_current = ip_count.fetch_add(1, Ordering::SeqCst);
+            .or_insert_with(|| AtomicUsize::new(0))
+            .fetch_add(1, Ordering::SeqCst);
         if ip_current >= self.limits.max_connections_per_ip {
-            ip_count.fetch_sub(1, Ordering::SeqCst);
-            self.total_connections.fetch_sub(1, Ordering::SeqCst);
+            self.release(ip);
             return Err(LimitError::TooManyConnectionsFromIp {
                 ip: ip.to_string(),
                 limit: self.limits.max_connections_per_ip,
@@ -410,9 +413,22 @@ impl ConnectionTracker {
 
     fn release(&self, ip: &str) {
         self.total_connections.fetch_sub(1, Ordering::SeqCst);
-        if let Some(count) = self.connections_per_ip.get(ip) {
-            count.fetch_sub(1, Ordering::SeqCst);
+        let now_zero = self
+            .connections_per_ip
+            .get(ip)
+            .is_some_and(|count| count.fetch_sub(1, Ordering::SeqCst) == 1);
+        if now_zero {
+            // Drop idle IPs so the map does not grow with every address ever
+            // seen. Re-checked under the shard lock: a concurrent acquire
+            // that incremented it keeps the entry.
+            self.connections_per_ip
+                .remove_if(ip, |_, c| c.load(Ordering::SeqCst) == 0);
         }
+    }
+
+    /// Number of IPs currently tracked.
+    pub fn tracked_ips(&self) -> usize {
+        self.connections_per_ip.len()
     }
 }
 
@@ -605,6 +621,22 @@ impl MetricsSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_size_overflow_and_tracker_prunes() {
+        assert_eq!(parse_size_string("99999999999999999999gb"), None);
+        assert_eq!(parse_size_string(&format!("{}gb", usize::MAX / 2)), None);
+        assert_eq!(parse_size_string("2kb"), Some(2048));
+
+        let tracker = ConnectionTracker::new(LimitsConfig::default());
+        {
+            let _a = tracker.try_acquire("1.2.3.4").unwrap();
+            let _b = tracker.try_acquire("1.2.3.4").unwrap();
+            assert_eq!(tracker.tracked_ips(), 1);
+        }
+        assert_eq!(tracker.tracked_ips(), 0);
+        assert_eq!(tracker.connection_count(), 0);
+    }
 
     #[test]
     fn test_parse_size_string() {

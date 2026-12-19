@@ -56,6 +56,26 @@ impl HealthStatus {
         matches!(self, HealthStatus::Up | HealthStatus::Degraded)
     }
 
+    /// Severity for aggregation: the overall status is the worst one.
+    /// `Unknown` is unhealthy (see `is_healthy`), below `Down`.
+    fn severity(&self) -> u8 {
+        match self {
+            HealthStatus::Up => 0,
+            HealthStatus::Degraded => 1,
+            HealthStatus::Unknown => 2,
+            HealthStatus::Down => 3,
+        }
+    }
+
+    /// The worse of two statuses.
+    pub fn worst(self, other: HealthStatus) -> HealthStatus {
+        if other.severity() > self.severity() {
+            other
+        } else {
+            self
+        }
+    }
+
     pub fn as_str(&self) -> &'static str {
         match self {
             HealthStatus::Up => "UP",
@@ -141,12 +161,8 @@ impl HealthReport {
     }
 
     pub fn with_check(mut self, result: HealthCheckResult) -> Self {
-        // Update overall status
-        if result.status == HealthStatus::Down {
-            self.status = HealthStatus::Down;
-        } else if result.status == HealthStatus::Degraded && self.status != HealthStatus::Down {
-            self.status = HealthStatus::Degraded;
-        }
+        // Update overall status (worst wins; Unknown counts as unhealthy)
+        self.status = self.status.worst(result.status);
         self.checks.insert(result.name.clone(), result);
         self
     }
@@ -275,8 +291,9 @@ impl HealthCheckConfig {
     }
 }
 
-/// A health check function.
-pub type HealthCheckFn = Box<dyn Fn() -> HealthCheckResult + Send + Sync>;
+/// A health check function. Shared (`Arc`) so a check can run on its own
+/// thread and be abandoned when it exceeds `HealthCheckConfig::timeout`.
+pub type HealthCheckFn = std::sync::Arc<dyn Fn() -> HealthCheckResult + Send + Sync>;
 
 /// Cached health check result.
 struct CachedResult {
@@ -311,7 +328,7 @@ impl HealthCheckMiddleware {
         F: Fn() -> HealthCheckResult + Send + Sync + 'static,
     {
         let mut checks = self.checks.write();
-        checks.insert(name.to_string(), Box::new(check));
+        checks.insert(name.to_string(), std::sync::Arc::new(check));
     }
 
     /// Set readiness status.
@@ -336,23 +353,31 @@ impl HealthCheckMiddleware {
             report = report.with_system_info(SystemInfo::collect());
         }
 
-        let checks = self.checks.read();
-        for (name, check) in checks.iter() {
+        // Snapshot the checks so no lock is held while they run.
+        let checks: Vec<(String, HealthCheckFn)> = self
+            .checks
+            .read()
+            .iter()
+            .map(|(n, c)| (n.clone(), std::sync::Arc::clone(c)))
+            .collect();
+        for (name, check) in checks {
             let start = Instant::now();
 
             // Check cache
-            if let Some(cache_duration) = self.config.cache_duration {
+            let cached = self.config.cache_duration.and_then(|cache_duration| {
                 let cache = self.cache.read();
-                if let Some(cached) = cache.get(name) {
-                    if cached.cached_at.elapsed() < cache_duration {
-                        report = report.with_check(cached.result.clone());
-                        continue;
-                    }
-                }
+                cache
+                    .get(&name)
+                    .filter(|c| c.cached_at.elapsed() < cache_duration)
+                    .map(|c| c.result.clone())
+            });
+            if let Some(result) = cached {
+                report = self.add_result(report, result);
+                continue;
             }
 
-            // Run the check
-            let mut result = check();
+            // Run the check (bounded by the configured timeout)
+            let mut result = run_with_timeout(&name, check, self.config.timeout);
             result = result.with_duration(start.elapsed());
 
             // Update cache
@@ -367,15 +392,22 @@ impl HealthCheckMiddleware {
                 );
             }
 
-            if self.config.include_details {
-                report = report.with_check(result);
-            } else if result.status == HealthStatus::Down {
-                // Always include failed checks
-                report.status = HealthStatus::Down;
-            }
+            report = self.add_result(report, result);
         }
 
         report
+    }
+
+    /// Fold one check into the report: always into the overall status, and
+    /// into the per-check details only when `include_details` is on (a cache
+    /// HIT follows the same rule as a fresh run).
+    fn add_result(&self, mut report: HealthReport, result: HealthCheckResult) -> HealthReport {
+        if self.config.include_details {
+            report.with_check(result)
+        } else {
+            report.status = report.status.worst(result.status);
+            report
+        }
     }
 
     /// Generate liveness response.
@@ -465,6 +497,33 @@ impl Middleware for HealthCheckMiddleware {
     }
 }
 
+/// Run `check` on its own thread and wait at most `timeout`. A check that
+/// does not finish in time reports `Down` (its thread is left to finish on
+/// its own). A zero timeout runs the check inline, unbounded.
+fn run_with_timeout(name: &str, check: HealthCheckFn, timeout: Duration) -> HealthCheckResult {
+    if timeout.is_zero() {
+        return check();
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let spawned = std::thread::Builder::new()
+        .name("cello-health".into())
+        .spawn(move || {
+            let _ = tx.send(check());
+        });
+    if spawned.is_err() {
+        return HealthCheckResult::down(name, "health check could not be started");
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            HealthCheckResult::down(name, "health check timed out")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            HealthCheckResult::down(name, "health check failed")
+        }
+    }
+}
+
 /// Built-in health checks.
 pub mod builtin {
     use super::*;
@@ -516,11 +575,21 @@ pub mod builtin {
 
             let disks = Disks::new_with_refreshed_list();
 
-            for disk in disks.list() {
-                if disk.mount_point().to_string_lossy().starts_with(&path) {
+            // The disk holding `path` is the one with the longest mount point
+            // that is a (component-wise) prefix of it — not the first mount
+            // whose name happens to start with the path.
+            let target = std::path::Path::new(&path);
+            let disk = disks
+                .list()
+                .iter()
+                .filter(|d| target.starts_with(d.mount_point()))
+                .max_by_key(|d| d.mount_point().components().count());
+
+            if let Some(disk) = disk {
+                {
                     let total = disk.total_space();
                     let available = disk.available_space();
-                    let used = total - available;
+                    let used = total.saturating_sub(available);
                     let usage = if total > 0 {
                         (used as f64 / total as f64) * 100.0
                     } else {
@@ -569,11 +638,11 @@ mod tests {
     #[test]
     fn test_health_report() {
         let report = HealthReport::new()
-            .with_version("1.4.1")
+            .with_version("1.5.0")
             .with_check(HealthCheckResult::up("test"));
 
         assert_eq!(report.status, HealthStatus::Up);
-        assert_eq!(report.version, Some("1.4.1".to_string()));
+        assert_eq!(report.version, Some("1.5.0".to_string()));
         assert!(report.checks.contains_key("test"));
     }
 
@@ -584,6 +653,52 @@ mod tests {
             .with_check(HealthCheckResult::down("service2", "Connection failed"));
 
         assert_eq!(report.status, HealthStatus::Down);
+    }
+
+    #[test]
+    fn unknown_and_degraded_aggregate() {
+        let r = HealthReport::new().with_check(HealthCheckResult {
+            status: HealthStatus::Unknown,
+            ..HealthCheckResult::up("x")
+        });
+        assert_eq!(r.status, HealthStatus::Unknown);
+        assert!(!r.status.is_healthy());
+    }
+
+    #[test]
+    fn no_details_hides_cached_results_and_keeps_status() {
+        let mw = HealthCheckMiddleware::new(HealthCheckConfig {
+            include_details: false,
+            cache_duration: Some(Duration::from_secs(60)),
+            ..HealthCheckConfig::default()
+        });
+        mw.register_check("db", || HealthCheckResult {
+            status: HealthStatus::Degraded,
+            ..HealthCheckResult::up("db")
+        });
+        for _ in 0..2 {
+            // miss, then cache HIT
+            let r = mw.run_checks();
+            assert!(r.checks.is_empty());
+            assert_eq!(r.status, HealthStatus::Degraded);
+        }
+    }
+
+    #[test]
+    fn slow_check_times_out() {
+        let mw = HealthCheckMiddleware::new(HealthCheckConfig {
+            timeout: Duration::from_millis(50),
+            cache_duration: None,
+            ..HealthCheckConfig::default()
+        });
+        mw.register_check("slow", || {
+            std::thread::sleep(Duration::from_secs(2));
+            HealthCheckResult::up("slow")
+        });
+        let t = Instant::now();
+        let r = mw.run_checks();
+        assert!(t.elapsed() < Duration::from_secs(1));
+        assert_eq!(r.status, HealthStatus::Down);
     }
 
     #[test]

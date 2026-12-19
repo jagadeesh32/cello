@@ -456,10 +456,17 @@ impl RedisClient for MockRedisClient {
     fn set(&self, key: &str, value: RedisValue, ttl: Option<Duration>) -> Result<(), RedisError> {
         let start = Instant::now();
         self.data.write().insert(key.to_string(), value);
-        if let Some(ttl) = ttl {
-            self.ttls
-                .write()
-                .insert(key.to_string(), Instant::now() + ttl);
+        match ttl {
+            Some(ttl) => {
+                self.ttls
+                    .write()
+                    .insert(key.to_string(), Instant::now() + ttl);
+            }
+            // Like Redis `SET`: a plain set discards any previous expiry
+            // (a stale one would delete the new value).
+            None => {
+                self.ttls.write().remove(key);
+            }
         }
         self.metrics.record_set();
         self.metrics
@@ -592,21 +599,24 @@ impl RedisClient for MockRedisClient {
     fn lrange(&self, key: &str, start: i64, stop: i64) -> Result<Vec<RedisValue>, RedisError> {
         let data = self.data.read();
         if let Some(RedisValue::Array(arr)) = data.get(key) {
+            // Redis semantics: negative indexes count from the end; a start
+            // before the list clamps to 0, but a stop before the list (e.g.
+            // `-100` on 3 items) means an empty range, not the first item.
             let len = arr.len() as i64;
             let start = if start < 0 {
                 (len + start).max(0)
             } else {
                 start
-            } as usize;
+            };
             let stop = if stop < 0 {
-                (len + stop).max(0)
+                len + stop
             } else {
                 stop.min(len - 1)
-            } as usize;
-            if start > stop || start >= arr.len() {
+            };
+            if stop < 0 || start > stop || start >= len {
                 Ok(Vec::new())
             } else {
-                Ok(arr[start..=stop.min(arr.len() - 1)].to_vec())
+                Ok(arr[start as usize..=stop as usize].to_vec())
             }
         } else {
             Ok(Vec::new())
@@ -667,6 +677,32 @@ impl RedisClient for MockRedisClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lrange_negative_out_of_range_stop_is_empty() {
+        let c = MockRedisClient::new(RedisConfig::default());
+        for v in ["a", "b", "c"] {
+            c.rpush("l", RedisValue::String(v.into())).unwrap();
+        }
+        assert!(c.lrange("l", 0, -100).unwrap().is_empty());
+        assert_eq!(c.lrange("l", -100, -1).unwrap().len(), 3);
+        assert_eq!(c.lrange("l", 0, -1).unwrap().len(), 3);
+        assert_eq!(c.lrange("l", 1, 1).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn plain_set_clears_previous_ttl() {
+        let c = MockRedisClient::new(RedisConfig::default());
+        c.set(
+            "k",
+            RedisValue::String("old".into()),
+            Some(Duration::from_millis(1)),
+        )
+        .unwrap();
+        c.set("k", RedisValue::String("new".into()), None).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(c.get("k").unwrap().is_some());
+    }
 
     #[test]
     fn test_redis_config() {

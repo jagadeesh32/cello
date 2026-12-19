@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "cello-framework"
-version = "1.4.1"
+version = "1.5.0"
 description = "Ultra-fast Rust-powered Python async web framework"
 readme = "README.md"
 license = { text = "MIT" }
@@ -54,6 +54,8 @@ module-name = "cello._cello"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
+# Several suites use bare `async def` tests (pytest-asyncio is a dev dependency).
+asyncio_mode = "auto"
 markers = [
     "integration: marks tests as integration tests (may require running server)",
 ]

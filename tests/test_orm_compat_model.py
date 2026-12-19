@@ -269,11 +269,14 @@ def test_fk_init_attributes():
         "id": None, "title": "t", "author_id": 5, "editor_ref": None, "pages": None,
     }
     b2 = Book(title="t", author_id=5)
-    assert b2.author is None and b2.author_id == 5
+    # 1.5.0 review fix H37 (deliberate break; was ``b2.author is None``): an
+    # explicit id also sets ``<name>``, as on a row loaded from the database.
+    assert b2.author == 5 and b2.author_id == 5
     assert b2.to_dict()["author_id"] == 5
     # FK with db_column: the "<name>_id" kwarg is the db_column itself.
     b3 = Book(title="t", author_id=1, editor_ref=9)
-    assert b3.editor_ref == 9 and b3.editor is None
+    # 1.5.0 review fix H37 (deliberate break; was ``b3.editor is None``).
+    assert b3.editor_ref == 9 and b3.editor == 9
     assert b3.to_dict()["editor_ref"] == 9
     b4 = Book(title="t", author_id=1, editor_id=9)
     assert not hasattr(b4, "editor_id") and b4.editor is None

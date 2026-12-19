@@ -18,18 +18,6 @@ use super::{path_matches_skip, Middleware, MiddlewareAction, MiddlewareError, Mi
 use crate::request::Request;
 use crate::response::Response;
 
-/// Constant-time string comparison to prevent timing attacks.
-/// This is critical for password and token validation.
-#[inline]
-fn secure_compare(a: &str, b: &str) -> bool {
-    // First check if lengths match (this can leak length, but that's acceptable)
-    if a.len() != b.len() {
-        return false;
-    }
-    // Use constant-time comparison for the actual bytes
-    a.as_bytes().ct_eq(b.as_bytes()).into()
-}
-
 /// Constant-time equality that also hides the lengths: both sides are hashed
 /// to fixed-size SHA-256 digests first, then compared with `subtle`.
 #[inline]
@@ -61,6 +49,24 @@ pub fn credentials_match(
 // JWT Authentication
 // ============================================================================
 
+/// The JWT `aud` claim: a single audience or a list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Audience {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Audience {
+    /// Whether `audience` is (one of) the token's audience(s).
+    pub fn contains(&self, audience: &str) -> bool {
+        match self {
+            Audience::One(a) => a == audience,
+            Audience::Many(list) => list.iter().any(|a| a == audience),
+        }
+    }
+}
+
 /// JWT claims structure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtClaims {
@@ -76,9 +82,9 @@ pub struct JwtClaims {
     /// Issuer
     #[serde(skip_serializing_if = "Option::is_none")]
     pub iss: Option<String>,
-    /// Audience
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub aud: Option<String>,
+    /// Audience: one string or an array (RFC 7519 §4.1.3 allows both).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub aud: Option<Audience>,
     /// Custom claims
     #[serde(flatten)]
     pub custom: HashMap<String, serde_json::Value>,
@@ -110,7 +116,7 @@ impl JwtClaims {
 
     /// Add audience claim.
     pub fn with_audience(mut self, audience: &str) -> Self {
-        self.aud = Some(audience.to_string());
+        self.aud = Some(Audience::One(audience.to_string()));
         self
     }
 
@@ -182,10 +188,46 @@ impl JwtConfig {
     }
 
     /// Create JWT token from claims.
+    ///
+    /// For HMAC algorithms `secret` is the shared secret; for RSA / ECDSA /
+    /// EdDSA it must be the PEM-encoded *private* key.
     pub fn encode(&self, claims: &JwtClaims) -> Result<String, JwtError> {
         let header = Header::new(self.algorithm);
-        let key = EncodingKey::from_secret(&self.secret);
+        let key = match self.algorithm {
+            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
+                Ok(EncodingKey::from_secret(&self.secret))
+            }
+            Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512 => EncodingKey::from_rsa_pem(&self.secret),
+            Algorithm::ES256 | Algorithm::ES384 => EncodingKey::from_ec_pem(&self.secret),
+            Algorithm::EdDSA => EncodingKey::from_ed_pem(&self.secret),
+        }
+        .map_err(|e| JwtError::EncodingFailed(e.to_string()))?;
         encode(&header, claims, &key).map_err(|e| JwtError::EncodingFailed(e.to_string()))
+    }
+
+    /// The verification key: the shared secret (HMAC) or the PEM-encoded
+    /// *public* key (RSA / ECDSA / EdDSA). `from_secret` for an asymmetric
+    /// algorithm fails every verification.
+    fn decoding_key(&self) -> Result<DecodingKey, JwtError> {
+        match self.algorithm {
+            Algorithm::HS256 | Algorithm::HS384 | Algorithm::HS512 => {
+                Ok(DecodingKey::from_secret(&self.secret))
+            }
+            Algorithm::RS256
+            | Algorithm::RS384
+            | Algorithm::RS512
+            | Algorithm::PS256
+            | Algorithm::PS384
+            | Algorithm::PS512 => DecodingKey::from_rsa_pem(&self.secret),
+            Algorithm::ES256 | Algorithm::ES384 => DecodingKey::from_ec_pem(&self.secret),
+            Algorithm::EdDSA => DecodingKey::from_ed_pem(&self.secret),
+        }
+        .map_err(|e| JwtError::ValidationFailed(e.to_string()))
     }
 
     /// Decode and validate JWT token.
@@ -196,11 +238,15 @@ impl JwtConfig {
         if let Some(ref iss) = self.issuer {
             validation.set_issuer(&[iss]);
         }
-        if let Some(ref aud) = self.audience {
-            validation.set_audience(&[aud]);
+        match self.audience {
+            Some(ref aud) => validation.set_audience(&[aud]),
+            // jsonwebtoken rejects any token carrying `aud` unless an
+            // expected audience is set; with none configured, `aud` is not
+            // checked (as for `iss`).
+            None => validation.validate_aud = false,
         }
 
-        let key = DecodingKey::from_secret(&self.secret);
+        let key = self.decoding_key()?;
         let data = decode::<JwtClaims>(token, &key, &validation)
             .map_err(|e| JwtError::ValidationFailed(e.to_string()))?;
 
@@ -388,12 +434,12 @@ impl BasicAuth {
 
         Self {
             realm: "Restricted".to_string(),
-            // Use secure_compare for timing-attack-resistant validation.
+            // Digest comparison hides both the content and the lengths.
             // Evaluate BOTH comparisons (bitwise `&`, not short-circuiting `&&`) so the
             // response time does not reveal whether only the username was wrong.
             validator: Arc::new(move |u, p| {
-                let user_ok = secure_compare(u, &expected_user);
-                let pass_ok = secure_compare(p, &expected_pass);
+                let user_ok = digest_eq(u, &expected_user);
+                let pass_ok = digest_eq(p, &expected_pass);
                 user_ok & pass_ok
             }),
             skip_paths: Vec::new(),
@@ -501,11 +547,17 @@ impl Middleware for BasicAuth {
         Ok(MiddlewareAction::Continue)
     }
 
-    fn after(&self, _request: &Request, response: &mut Response) -> MiddlewareResult {
+    fn after(&self, request: &Request, response: &mut Response) -> MiddlewareResult {
         // Defense-in-depth: ensure the challenge header is present on any 401
         // produced downstream (e.g. by a handler) as well. `set_header` inserts
         // idempotently, so re-setting a value already present is harmless.
-        if response.status == 401 {
+        // Skipped paths are not Basic-protected: a 401 there (e.g. from a
+        // bearer-token handler) must not make browsers show a login prompt.
+        let skipped = self
+            .skip_paths
+            .iter()
+            .any(|p| path_matches_skip(&request.path, p));
+        if response.status == 401 && !skipped {
             response.set_header(
                 "WWW-Authenticate",
                 &format!("Basic realm=\"{}\"", self.realm),
@@ -559,9 +611,9 @@ impl ApiKeyAuth {
         let expected_key = api_key.to_string();
         Self {
             location: ApiKeyLocation::default(),
-            // Use secure_compare for timing-attack-resistant validation
+            // Digest comparison: constant time, and the key length is not leaked.
             validator: Arc::new(move |key| {
-                if secure_compare(key, &expected_key) {
+                if digest_eq(key, &expected_key) {
                     Some("default".to_string())
                 } else {
                     None
@@ -761,6 +813,55 @@ mod tests {
         let decoded = config.decode(&token).unwrap();
 
         assert_eq!(decoded.sub, "user123");
+    }
+
+    #[test]
+    fn audience_array_and_unconfigured_audience() {
+        let signer = JwtConfig::new(b"k");
+        let mut claims = JwtClaims::new("u", Duration::from_secs(60));
+        claims.aud = Some(Audience::Many(vec!["api".into(), "web".into()]));
+        let token = signer.encode(&claims).unwrap();
+
+        // No audience configured: `aud` is not checked (was rejected).
+        assert!(JwtConfig::new(b"k").decode(&token).is_ok());
+        // Configured audience must be one of the array entries.
+        let decoded = JwtConfig::new(b"k").audience("web").decode(&token).unwrap();
+        assert!(decoded.aud.unwrap().contains("web"));
+        assert!(JwtConfig::new(b"k")
+            .audience("other")
+            .decode(&token)
+            .is_err());
+    }
+
+    #[test]
+    fn asymmetric_keys_use_pem() {
+        const PRIVATE: &str = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIDVdsJ+u9ZfihrEnC5pDXF9V87uYobH99mHCUcqes7Pu\n-----END PRIVATE KEY-----\n";
+        const PUBLIC: &str = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAlY6OTE4WymxqhwtanoRlzDEPcMldWF8gQY5Yd3aTewI=\n-----END PUBLIC KEY-----\n";
+        let signer = JwtConfig::new(PRIVATE.as_bytes()).algorithm(Algorithm::EdDSA);
+        let verifier = JwtConfig::new(PUBLIC.as_bytes()).algorithm(Algorithm::EdDSA);
+        let token = signer
+            .encode(&JwtClaims::new("u", Duration::from_secs(60)))
+            .unwrap();
+        assert_eq!(verifier.decode(&token).unwrap().sub, "u");
+    }
+
+    #[test]
+    fn static_credentials_and_skip_paths() {
+        let auth = BasicAuth::new("admin", "pw").skip_path("/public");
+        assert!((auth.validator)("admin", "pw"));
+        assert!(!(auth.validator)("admin", "pwx"));
+        assert!(!(auth.validator)("admi", "pw"));
+        let mut resp = Response::new(401);
+        auth.after(&Request::new("GET", "/public/x"), &mut resp)
+            .unwrap();
+        assert!(resp.header("WWW-Authenticate").is_none());
+        auth.after(&Request::new("GET", "/private"), &mut resp)
+            .unwrap();
+        assert!(resp.header("WWW-Authenticate").is_some());
+
+        let key = ApiKeyAuth::new("sekrit");
+        assert_eq!((key.validator)("sekrit").as_deref(), Some("default"));
+        assert!((key.validator)("sekri").is_none());
     }
 
     #[test]

@@ -1043,7 +1043,7 @@ def test_version():
     """Test that version is 1.2.0."""
     import cello
 
-    assert cello.__version__ == "1.4.1"
+    assert cello.__version__ == "1.5.0"
 
 
 def test_all_exports():
@@ -1845,7 +1845,7 @@ def test_version_v090():
     """Test that version is 1.2.0 (updated from 0.9.0)."""
     import cello
 
-    assert cello.__version__ == "1.4.1"
+    assert cello.__version__ == "1.5.0"
 
 
 def test_v090_exports_in_all():
@@ -2730,6 +2730,11 @@ async def test_graphql_engine_error_handling():
     result = await gql.execute("{ failing }")
     assert "errors" in result
     assert len(result["errors"]) == 1
+    # Review fix H42 (deliberate change): an unexpected resolver exception is
+    # reported generically unless the engine runs with debug=True.
+    assert result["errors"][0]["message"] == "Internal server error"
+    gql.debug = True
+    result = await gql.execute("{ failing }")
     assert "Something broke" in result["errors"][0]["message"]
 
 
@@ -3638,7 +3643,7 @@ def test_version_v0100():
     """Test that version is 1.2.0."""
     import cello
 
-    assert cello.__version__ == "1.4.1"
+    assert cello.__version__ == "1.5.0"
 
 
 def test_v0100_exports_in_all():

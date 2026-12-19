@@ -153,6 +153,8 @@ mod port {
         inner: Mutex<Inner>,
         /// A wake byte is in flight; skip the syscall until the loop drains.
         armed: AtomicBool,
+        /// The process that created the pipe: a forked child must not share it.
+        pid: u32,
         rfd: RawFd,
         wfd: RawFd,
     }
@@ -179,16 +181,35 @@ mod port {
             }
             if !self.armed.swap(true, Ordering::AcqRel) {
                 let byte = 1u8;
-                // EAGAIN (pipe full) means a wake is already pending.
-                unsafe { libc::write(self.wfd, &byte as *const u8 as *const libc::c_void, 1) };
+                // EAGAIN (pipe full) means a wake is already pending. Retry on
+                // EINTR: giving up would leave `armed` set with no byte in the
+                // pipe, and no later completion would wake the loop again.
+                loop {
+                    let n = unsafe {
+                        libc::write(self.wfd, &byte as *const u8 as *const libc::c_void, 1)
+                    };
+                    if n >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                    {
+                        break;
+                    }
+                }
             }
         }
 
         fn drain(&self, py: Python<'_>) {
             let mut buf = [0u8; 256];
-            while unsafe { libc::read(self.rfd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) }
-                > 0
-            {}
+            loop {
+                let n = unsafe {
+                    libc::read(self.rfd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                };
+                if n > 0 {
+                    continue;
+                }
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                break;
+            }
             // Disarm before taking the queue: a producer that pushes after the
             // swap below re-arms and triggers another (possibly empty) drain.
             self.armed.store(false, Ordering::Release);
@@ -274,8 +295,20 @@ mod port {
     /// Must be called on the loop's thread (it calls `add_reader`).
     pub(super) fn port_for(py: Python<'_>, event_loop: &PyAny) -> PyResult<Arc<Port>> {
         let key = event_loop.as_ptr() as usize;
-        if let Some(p) = ports().get(&key) {
-            return Ok(p.clone());
+        let pid = std::process::id();
+        let stale = match ports().get(&key) {
+            Some(p) if p.pid == pid => return Ok(p.clone()),
+            Some(p) => Some(p.clone()),
+            None => None,
+        };
+        if let Some(stale) = stale {
+            // Inherited across fork: the pipe is shared with the parent, so a
+            // completion in either process could wake the other's loop. Stop
+            // watching it and leak it (its fds stay valid; closing them could
+            // let a recycled descriptor be read by the stale reader).
+            let _ = event_loop.call_method1("remove_reader", (stale.rfd,));
+            ports().remove(&key);
+            std::mem::forget(stale);
         }
         let (rfd, wfd) = new_pipe()?;
         let port = Arc::new(Port {
@@ -284,6 +317,7 @@ mod port {
                 closed: false,
             }),
             armed: AtomicBool::new(false),
+            pid,
             rfd,
             wfd,
         });
@@ -428,4 +462,13 @@ pub fn ready(py: Python<'_>, value: PyObject) -> PyResult<&PyAny> {
     let fut = event_loop.call_method0("create_future")?;
     fut.call_method1("set_result", (value,))?;
     Ok(fut)
+}
+
+/// Spawn a detached task on the `cello-io` runtime (for producers that outlive
+/// one awaitable, such as a streamed LLM response feeding a channel).
+pub fn spawn<F>(fut: F) -> PyResult<tokio::task::JoinHandle<()>>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    Ok(io_handle()?.spawn(fut))
 }

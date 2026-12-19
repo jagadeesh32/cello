@@ -53,6 +53,13 @@ pub trait ExceptionHandler: Send + Sync {
     /// Handle the exception and return a response.
     fn handle(&self, context: &mut ExceptionContext) -> ExceptionResult;
 
+    /// Whether this handler applies to `exception`. Handlers are tried in
+    /// priority order and the first one that applies (and succeeds) answers;
+    /// the default applies to everything (a catch-all).
+    fn can_handle(&self, _exception: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+        true
+    }
+
     /// Priority of this handler (lower = higher priority).
     fn priority(&self) -> i32 {
         0
@@ -67,6 +74,62 @@ pub trait ExceptionHandler: Send + Sync {
     fn enabled(&self) -> bool {
         true
     }
+}
+
+// ============================================================================
+// Typed client errors
+// ============================================================================
+
+macro_rules! client_error {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone)]
+        pub struct $name(pub String);
+
+        impl $name {
+            pub fn new(message: impl Into<String>) -> Self {
+                Self(message.into())
+            }
+        }
+
+        impl std::fmt::Display for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+
+        impl std::error::Error for $name {}
+    };
+}
+
+client_error!(
+    /// Raise to get a 400 from `ValidationErrorHandler`. The message is meant
+    /// for the client.
+    ValidationError
+);
+client_error!(
+    /// Raise to get a 401 from `AuthenticationErrorHandler`.
+    AuthenticationError
+);
+client_error!(
+    /// Raise to get a 403 from `AuthorizationErrorHandler`.
+    AuthorizationError
+);
+client_error!(
+    /// Raise to get a 404 from `NotFoundErrorHandler`.
+    NotFoundError
+);
+
+/// Whether `exception` is the typed client error `T`, or a
+/// `MiddlewareError` with the given status.
+fn is_client_error<T: std::error::Error + 'static>(
+    exception: &(dyn std::error::Error + Send + Sync + 'static),
+    status: u16,
+) -> bool {
+    exception.downcast_ref::<T>().is_some()
+        || exception
+            .downcast_ref::<super::MiddlewareError>()
+            .is_some_and(|e| e.status == status)
 }
 
 // ============================================================================
@@ -115,6 +178,10 @@ impl ValidationErrorHandler {
 }
 
 impl ExceptionHandler for ValidationErrorHandler {
+    fn can_handle(&self, exception: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+        is_client_error::<ValidationError>(exception, 400)
+    }
+
     fn handle(&self, context: &mut ExceptionContext) -> ExceptionResult {
         let mut response = Response::new(400);
 
@@ -153,6 +220,10 @@ impl AuthenticationErrorHandler {
 }
 
 impl ExceptionHandler for AuthenticationErrorHandler {
+    fn can_handle(&self, exception: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+        is_client_error::<AuthenticationError>(exception, 401)
+    }
+
     fn handle(&self, context: &mut ExceptionContext) -> ExceptionResult {
         let mut response = Response::new(401);
 
@@ -192,6 +263,10 @@ impl AuthorizationErrorHandler {
 }
 
 impl ExceptionHandler for AuthorizationErrorHandler {
+    fn can_handle(&self, exception: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+        is_client_error::<AuthorizationError>(exception, 403)
+    }
+
     fn handle(&self, context: &mut ExceptionContext) -> ExceptionResult {
         let mut response = Response::new(403);
 
@@ -230,6 +305,10 @@ impl NotFoundErrorHandler {
 }
 
 impl ExceptionHandler for NotFoundErrorHandler {
+    fn can_handle(&self, exception: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+        is_client_error::<NotFoundError>(exception, 404)
+    }
+
     fn handle(&self, context: &mut ExceptionContext) -> ExceptionResult {
         let mut response = Response::new(404);
 
@@ -361,8 +440,11 @@ pub struct ExceptionHandlerMiddleware {
 impl ExceptionHandlerMiddleware {
     /// Create new exception handler middleware with default handlers.
     pub fn new() -> Self {
-        let config = ExceptionHandlerConfig::default();
+        Self::with_config(ExceptionHandlerConfig::default())
+    }
 
+    /// Create with custom config (passed to every built-in handler).
+    pub fn with_config(config: ExceptionHandlerConfig) -> Self {
         let mut handlers: Vec<Box<dyn ExceptionHandler>> = Vec::new();
 
         // Add built-in handlers in priority order
@@ -376,13 +458,6 @@ impl ExceptionHandlerMiddleware {
         handlers.sort_by_key(|h| h.priority());
 
         Self { handlers, config }
-    }
-
-    /// Create with custom config.
-    pub fn with_config(config: ExceptionHandlerConfig) -> Self {
-        let mut instance = Self::new();
-        instance.config = config;
-        instance
     }
 
     /// Add a custom exception handler.
@@ -412,7 +487,7 @@ impl ExceptionHandlerMiddleware {
 
         // Try each handler in priority order
         for handler in &self.handlers {
-            if !handler.enabled() {
+            if !handler.enabled() || !handler.can_handle(context.exception.as_ref()) {
                 continue;
             }
 
@@ -632,6 +707,39 @@ mod tests {
 
         // Should be handled by internal server error handler
         assert_eq!(response.status, 500);
+    }
+
+    #[test]
+    fn typed_errors_reach_their_handler() {
+        let mw = ExceptionHandlerMiddleware::new();
+        let cases: Vec<(Box<dyn std::error::Error + Send + Sync>, u16)> = vec![
+            (Box::new(ValidationError::new("bad")), 400),
+            (Box::new(AuthenticationError::new("who")), 401),
+            (Box::new(AuthorizationError::new("no")), 403),
+            (Box::new(NotFoundError::new("gone")), 404),
+            (Box::new(super::super::MiddlewareError::forbidden("x")), 403),
+            (Box::new(TestError("db password=hunter2".into())), 500),
+        ];
+        for (exc, status) in cases {
+            assert_eq!(mw.handle_exception(Request::default(), exc).status, status);
+        }
+    }
+
+    #[test]
+    fn with_config_reaches_handlers_and_hides_details() {
+        let mw = ExceptionHandlerMiddleware::with_config(ExceptionHandlerConfig {
+            include_traceback: false,
+            default_status_code: 503,
+            enable_logging: false,
+            ..ExceptionHandlerConfig::default()
+        });
+        let resp = mw.handle_exception(
+            Request::default(),
+            Box::new(TestError("db password=hunter2".into())),
+        );
+        assert_eq!(resp.status, 503);
+        let body = String::from_utf8(resp.body()).unwrap();
+        assert!(!body.contains("hunter2"), "{body}");
     }
 
     #[test]

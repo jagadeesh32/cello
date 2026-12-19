@@ -14,7 +14,9 @@ use std::task::{Context, Poll};
 use tokio_util::io::ReaderStream;
 
 /// The body type every response is built with.
-pub type ResBody = Either<Full<Bytes>, FileBody>;
+pub type ResBody = Either<Full<Bytes>, StreamedBody>;
+
+pub use crate::response::channel::ChannelBody;
 
 /// Wrap a buffer.
 #[inline]
@@ -85,5 +87,88 @@ impl Body for FileBody {
 
     fn size_hint(&self) -> SizeHint {
         SizeHint::with_exact(self.remaining)
+    }
+}
+
+/// A body sent after the response head: a streamed file or a live channel.
+///
+/// hyper resolves the service future as soon as the head is returned, so the
+/// per-request accounting (shutdown drain count, idle-watchdog in-flight
+/// count, latency) would end before a single body byte went out. The server
+/// moves that accounting into `guard`, which is dropped when the body ends or
+/// is dropped (client gone), and every frame is counted in `bytes_sent`.
+pub struct StreamedBody {
+    inner: Either<FileBody, ChannelBody>,
+    bytes_sent: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    guard: Option<super::RequestGuard>,
+}
+
+impl StreamedBody {
+    pub fn file(file: FileBody) -> Self {
+        StreamedBody {
+            inner: Either::Left(file),
+            bytes_sent: None,
+            guard: None,
+        }
+    }
+
+    pub fn channel(channel: ChannelBody) -> Self {
+        StreamedBody {
+            inner: Either::Right(channel),
+            bytes_sent: None,
+            guard: None,
+        }
+    }
+
+    /// Count every frame sent into `counter`.
+    pub fn count_into(mut self, counter: std::sync::Arc<std::sync::atomic::AtomicU64>) -> Self {
+        self.bytes_sent = Some(counter);
+        self
+    }
+
+    /// Keep `guard` alive until the body is finished or dropped.
+    pub(crate) fn attach(&mut self, guard: super::RequestGuard) {
+        self.guard = Some(guard);
+    }
+}
+
+impl Body for StreamedBody {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        let this = &mut *self;
+        let polled = match &mut this.inner {
+            Either::Left(file) => Pin::new(file).poll_frame(cx),
+            Either::Right(channel) => Pin::new(channel).poll_frame(cx),
+        };
+        match &polled {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(counter), Some(data)) = (&this.bytes_sent, frame.data_ref()) {
+                    counter.fetch_add(data.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            // Finished (or failed): the request is over.
+            Poll::Ready(_) => this.guard = None,
+            Poll::Pending => {}
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        match &self.inner {
+            Either::Left(f) => f.is_end_stream(),
+            Either::Right(c) => c.is_end_stream(),
+        }
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match &self.inner {
+            Either::Left(f) => f.size_hint(),
+            Either::Right(c) => c.size_hint(),
+        }
     }
 }

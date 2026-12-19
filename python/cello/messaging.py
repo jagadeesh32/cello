@@ -73,6 +73,48 @@ def _is_async(func: Callable) -> bool:
     return inspect.iscoroutinefunction(func)
 
 
+def _same_kind_wrapper(func: Callable, on_value: Optional[Callable] = None) -> Callable:
+    """A ``functools.wraps`` wrapper of the same kind as ``func`` (coroutine,
+    async generator, generator or plain function), calling ``on_value`` with
+    the return value (or each yielded value). The old wrappers were always
+    ``async def`` and ``await``-ed the call, which broke (async) generator
+    handlers and turned sync handlers into coroutines."""
+    import inspect
+
+    def note(value):
+        if on_value is not None and value is not None:
+            on_value(value)
+        return value
+
+    if inspect.isasyncgenfunction(func):
+        @wraps(func)
+        async def agen_wrapper(*args, **kwargs):
+            async for item in func(*args, **kwargs):
+                yield note(item)
+        return agen_wrapper
+    if inspect.isgeneratorfunction(func):
+        @wraps(func)
+        def gen_wrapper(*args, **kwargs):
+            for item in func(*args, **kwargs):
+                yield note(item)
+        return gen_wrapper
+    if inspect.iscoroutinefunction(func):
+        @wraps(func)
+        async def async_wrapper(*args, **kwargs):
+            return note(await func(*args, **kwargs))
+        return async_wrapper
+
+    @wraps(func)
+    def sync_wrapper(*args, **kwargs):
+        result = func(*args, **kwargs)
+        if inspect.isawaitable(result):
+            async def _finish():
+                return note(await result)
+            return _finish()
+        return note(result)
+    return sync_wrapper
+
+
 def kafka_consumer(topic: str, group: str = None, auto_commit: bool = True) -> Callable:
     """
     Decorator that wraps an async handler to consume messages from a Kafka topic.
@@ -96,12 +138,7 @@ def kafka_consumer(topic: str, group: str = None, auto_commit: bool = True) -> C
             return MessageResult.ACK
     """
     def decorator(func: Callable) -> Callable:
-        @wraps(func)
-        async def wrapper(*args, **kwargs):
-            # In a real implementation, this wrapper is registered with the
-            # Rust consumer loop which calls it for each incoming message.
-            result = await func(*args, **kwargs) if _is_async(func) else func(*args, **kwargs)
-            return result
+        wrapper = _same_kind_wrapper(func)
 
         # Attach metadata for the Rust runtime to discover
         wrapper._cello_consumer = True
@@ -133,20 +170,13 @@ def kafka_producer(topic: str) -> Callable:
             # Return value is automatically published to "events" topic
     """
     def decorator(func: Callable) -> Callable:
-        @wraps(func)
-        async def wrapper(*args, **kwargs):
-            result = await func(*args, **kwargs) if _is_async(func) else func(*args, **kwargs)
+        def record(value):
+            # Auto-publish intent for a non-None value: the Rust runtime
+            # intercepts this metadata to perform the actual publish. (A
+            # generator publishes each yielded value.)
+            wrapper._cello_last_publish = {"topic": topic, "value": value}
 
-            # Auto-publish return value if not None
-            if result is not None:
-                # The Rust runtime intercepts this metadata to perform the
-                # actual publish. In the placeholder implementation we
-                # attach the publish intent to the wrapper.
-                wrapper._cello_last_publish = {
-                    "topic": topic,
-                    "value": result,
-                }
-            return result
+        wrapper = _same_kind_wrapper(func, record)
 
         # Attach metadata for the Rust runtime to discover
         wrapper._cello_producer = True

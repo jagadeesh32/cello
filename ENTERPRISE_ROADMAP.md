@@ -362,6 +362,41 @@ class OrderSaga(Saga):
 
 ---
 
+### v1.5.0 - Native Agents (Released December 2026, preview) :white_check_mark:
+
+Release notes: [`docs/releases/v1.5.0.md`](docs/releases/v1.5.0.md) · design: [`docs/releases/v1.5.0-plan.md`](docs/releases/v1.5.0-plan.md)
+
+#### Native Agent SDK (`cello.agent`, preview)
+- Rust-native, streaming LLM provider clients (Anthropic, OpenAI-compatible); GIL released during calls
+- Tools from ordinary handlers: `@tool` reuses the schema registry for JSON Schema and native argument validation
+- Agent loop in Rust: parallel tool calls, `max_turns`/token/time budgets, structured output
+- SSE token streaming, conversation memory (in-memory, Redis, Postgres), background agents
+- MCP: serve app tools at `/mcp`, consume remote MCP servers
+- Guards on tool calls, confirmation-required tools, OpenTelemetry spans and Prometheus metrics
+- `FakeProvider` for testing without network or API keys
+
+```python
+from cello.agent import Agent, tool
+
+@tool
+async def get_order(order_id: int) -> dict:
+    """Look up an order by id."""
+    return await Order.objects.get(id=order_id)
+
+support = Agent(provider="anthropic", model="claude-sonnet-5-5", tools=[get_order])
+
+@app.post("/chat")
+async def chat(request):
+    return support.stream(request.json()["message"], session=request.session)
+```
+
+#### Deferred from v1.5.0
+- `cello migrate` leaves experimental status
+- Multi-tenancy, OAuth2/OIDC relying party (see below)
+- Agent cost budgets, history summarisation, background agents, Prometheus agent metrics
+
+---
+
 ### v1.1.0+ - Future Enhancements (Planned)
 
 #### OAuth2/OIDC Provider

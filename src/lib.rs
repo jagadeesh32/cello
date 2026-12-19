@@ -22,6 +22,7 @@
 #![allow(non_local_definitions)]
 
 // Core modules
+pub mod agent;
 pub mod arena;
 pub mod blueprint;
 pub mod handler;
@@ -586,14 +587,18 @@ impl Cello {
     }
 
     /// Enable CSRF protection middleware.
-    #[pyo3(signature = (cookie_name=None, header_name=None, allowed_origins=None))]
+    #[pyo3(signature = (cookie_name=None, header_name=None, allowed_origins=None, safe_methods=None))]
     pub fn enable_csrf(
         &mut self,
         cookie_name: Option<String>,
         header_name: Option<String>,
         allowed_origins: Option<Vec<String>>,
+        safe_methods: Option<Vec<String>>,
     ) {
         let mut config = middleware::csrf::CsrfConfig::default();
+        if let Some(m) = safe_methods {
+            config.safe_methods = m.iter().map(|m| m.trim().to_uppercase()).collect();
+        }
         if let Some(c) = cookie_name {
             config.cookie_name = c;
         }
@@ -652,23 +657,13 @@ impl Cello {
     pub fn invalidate_cache(&self, tags: Vec<String>) -> PyResult<()> {
         if let Some(store) = self.cache_store.read().as_ref() {
             let store = store.clone();
-            // Use std::thread to spawn if runtime not available or just spawn on default
-            // Since this runs in Python thread, we might not be in tokio context.
-            // But Cello starts a runtime?
-            // Safer to use block_in_place or just spawn if we knew we are in runtime.
-            // For now, let's assume we can just ignore errors or use simple blocking if the store is InMemory.
-            // But store is async.
-            // Let's spawn a thread that creates a runtime? No too heavy.
-            // let's try to get handle.
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _ = store.invalidate_tags(&tags).await;
-                });
-            } else {
-                // Fallback: This might happen if called before app.run() or from outside.
-                // We can start a temp runtime or just print warning.
-                eprintln!("Warning: Cache invalidation failed - no async runtime");
-            }
+            // The `cello-io` runtime is reachable from any thread: `async def`
+            // handlers run on the asyncio thread, where no Tokio runtime is
+            // current (`Handle::try_current` failed there and the tags were
+            // never invalidated).
+            crate::async_bridge::spawn(async move {
+                let _ = store.invalidate_tags(&tags).await;
+            })?;
         }
         Ok(())
     }
@@ -723,6 +718,56 @@ impl Cello {
         println!("   Full:      {}", config.base_path);
     }
 
+    /// Serve files from `config.root` under the URL prefix `config.prefix`
+    /// (GET/HEAD), through the native `StaticFilesMiddleware`.
+    ///
+    /// `cache_control` accepts a duration shorthand (`"1h"`, `"30d"`, `"1y"`,
+    /// or seconds) meaning `public, max-age=..`, or a full `Cache-Control`
+    /// value (`"no-cache"`, `"private, max-age=60"`), sent as is.
+    /// `enable_last_modified` is accepted for compatibility; the middleware
+    /// always sends `Last-Modified`.
+    pub fn enable_static_files(&mut self, config: PyStaticFilesConfig) -> PyResult<()> {
+        use middleware::static_files::{CacheControl, StaticFilesConfig, StaticFilesMiddleware};
+
+        if config.root.is_empty() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "StaticFilesConfig.root must name a directory",
+            ));
+        }
+        let prefix = if config.prefix.starts_with('/') {
+            config.prefix.clone()
+        } else {
+            format!("/{}", config.prefix)
+        };
+        let mut sc = StaticFilesConfig::new(&prefix, &config.root)
+            .etag(config.enable_etag)
+            .dir_listing(config.directory_listing);
+        sc = match config.index_file.as_deref() {
+            Some(name) if !name.is_empty() => sc.index(name),
+            _ => sc.no_index(),
+        };
+        if let Some(cc) = config.cache_control.as_deref().map(str::trim) {
+            let shorthand = !cc.is_empty()
+                && cc
+                    .trim_end_matches(['y', 'd', 'h', 'm', 's'])
+                    .bytes()
+                    .all(|b| b.is_ascii_digit())
+                && cc.bytes().next().is_some_and(|b| b.is_ascii_digit());
+            sc = if shorthand {
+                sc.cache_str(cc)
+            } else {
+                sc.cache(CacheControl::Custom(cc.to_string()))
+            };
+        }
+        self.middleware.add(StaticFilesMiddleware::with_config(sc));
+        println!(
+            "📁 Static files enabled: {} -> {}",
+            if prefix.is_empty() { "/" } else { &prefix },
+            config.root
+        );
+        Ok(())
+    }
+
     /// Enable GraphQL endpoint.
     #[pyo3(signature = (config=None))]
     pub fn enable_graphql(&mut self, config: Option<PyGraphQLConfig>) {
@@ -763,11 +808,31 @@ impl Cello {
             sslcert: config.sslcert.clone(),
             sslkey: config.sslkey.clone(),
         };
-        let database = db::PyDatabase::connect(&config.url, config.pool_size, tls_opts)?;
+        let secs = |s: u64| (s > 0).then(|| std::time::Duration::from_secs(s));
+        let options = db::postgres::PoolOptions {
+            connect_timeout: secs(config.connection_timeout_secs),
+            max_lifetime: secs(config.max_lifetime_secs),
+            idle_timeout: secs(config.idle_timeout_secs),
+        };
+        let database = db::PyDatabase::connect_with(
+            &config.url,
+            config.pool_size,
+            tls_opts,
+            config.application_name.as_deref(),
+            options,
+        )?;
         let sslmode = database.ssl_mode();
         self.database_client = Some(Py::new(py, database)?);
         println!("🗄️  Database pool enabled (native deadpool-postgres):");
         println!("   Pool size: {}", config.pool_size);
+        if config.min_idle > 1 {
+            // deadpool opens connections on demand only.
+            eprintln!(
+                "Warning: DatabaseConfig.min_idle={} is not applied: the native pool opens \
+                 connections lazily",
+                config.min_idle
+            );
+        }
         println!("   TLS:       sslmode={}", sslmode.as_str());
         Ok(())
     }
@@ -777,11 +842,24 @@ impl Cello {
     /// live client (see `db::PyRedis`).
     #[pyo3(signature = (config))]
     pub fn enable_redis(&mut self, py: Python<'_>, config: PyRedisConfig) -> PyResult<()> {
-        let redis = db::PyRedis::connect(&config.url)?;
+        // `tls`, `password` and `database` used to be ignored, so
+        // `RedisConfig(tls=True)` silently connected in plaintext.
+        let url = redis_effective_url(&config)?;
+        let connect_timeout = (config.connection_timeout_secs > 0)
+            .then(|| std::time::Duration::from_secs(config.connection_timeout_secs));
+        // `pool_size`/`min_idle` do not apply: the native client is one
+        // multiplexed, auto-reconnecting connection shared by all requests.
+        let redis = db::PyRedis::connect_with_timeout(&url, connect_timeout)?;
         self.redis_client = Some(Py::new(py, redis)?);
         println!("🔴 Redis connection enabled (native redis crate):");
         if config.cluster_mode {
             println!("   Cluster mode: requested (native client uses standard mode)");
+        }
+        if config.key_prefix.is_some() || config.default_ttl.is_some() {
+            eprintln!(
+                "Warning: RedisConfig.key_prefix / default_ttl are not applied by the native \
+                 client; prefix keys and pass TTLs explicitly"
+            );
         }
         Ok(())
     }
@@ -971,7 +1049,7 @@ impl Cello {
         version: Option<String>,
     ) -> PyResult<()> {
         let title = title.unwrap_or_else(|| "Cello API".to_string());
-        let version = version.unwrap_or_else(|| "1.4.1".to_string());
+        let version = version.unwrap_or_else(|| "1.5.0".to_string());
 
         // The handler code is a constant; title and version are passed in as
         // values (never spliced into source), and HTML-escaped where rendered.
@@ -1099,7 +1177,7 @@ def make_handlers(title, version):
         // Since the server's hot path is pure Rust I/O, we release the GIL with
         // allow_threads and block on a self-contained Tokio runtime. Python handlers
         // re-acquire the GIL individually via Python::with_gil when they need it.
-        py.allow_threads(|| {
+        let served: PyResult<()> = py.allow_threads(|| {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 // Bounds the blocking pool that offloaded sync handlers, async
@@ -1145,7 +1223,10 @@ def make_handlers(title, version):
                         }
                     }
 
-                    let _ = server.run().await;
+                    // Kept and returned after the shutdown hooks: a bind
+                    // failure (port in use, permission denied) must surface
+                    // as an exception, not a silent exit with status 0.
+                    let served = server.run().await;
 
                     // Ctrl-C (SIGINT) is delivered to CPython's own handler as well as
                     // Tokio's, which leaves a KeyboardInterrupt pending. The first Python
@@ -1164,9 +1245,10 @@ def make_handlers(title, version):
                             _ => {}
                         }
                     }
+                    served
                 })
         });
-        Ok(())
+        served
     }
 
     /// Internal route registration.
@@ -1734,6 +1816,25 @@ impl PySecurityHeadersConfig {
         cfg.coep = Some("require-corp".to_string());
         cfg.coop = Some("same-origin".to_string());
         cfg.corp = Some("same-origin".to_string());
+        // The "strict CSP" this preset promises (it used to set none): the
+        // same directives as the native `ContentSecurityPolicy::strict()`.
+        let d = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        cfg.csp_directives = Some(
+            [
+                ("default-src", d(&["'self'"])),
+                ("script-src", d(&["'self'"])),
+                ("style-src", d(&["'self'"])),
+                ("img-src", d(&["'self'", "data:"])),
+                ("font-src", d(&["'self'"])),
+                ("connect-src", d(&["'self'"])),
+                ("frame-ancestors", d(&["'none'"])),
+                ("base-uri", d(&["'self'"])),
+                ("form-action", d(&["'self'"])),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        );
         cfg
     }
 }
@@ -1750,14 +1851,22 @@ fn build_security_headers_mw(
 
     let mut mw = SecurityHeadersMiddleware::new();
 
-    mw.x_frame_options = cfg
-        .x_frame_options
-        .as_ref()
-        .map(|v| match v.to_uppercase().as_str() {
-            "DENY" => XFrameOptions::Deny,
-            "SAMEORIGIN" => XFrameOptions::SameOrigin,
-            other => XFrameOptions::AllowFrom(other.to_string()),
-        });
+    mw.x_frame_options = cfg.x_frame_options.as_ref().map(|v| {
+        let v = v.trim();
+        if v.eq_ignore_ascii_case("DENY") {
+            XFrameOptions::Deny
+        } else if v.eq_ignore_ascii_case("SAMEORIGIN") {
+            XFrameOptions::SameOrigin
+        } else {
+            // Keep the URL's case, and accept the full header value
+            // (`ALLOW-FROM https://a.example`) as well as a bare URL.
+            let url = match v.get(..11) {
+                Some(p) if p.eq_ignore_ascii_case("ALLOW-FROM ") => v[11..].trim(),
+                _ => v,
+            };
+            XFrameOptions::AllowFrom(url.to_string())
+        }
+    });
 
     mw.x_content_type_options = cfg.x_content_type_options;
 
@@ -2124,7 +2233,13 @@ impl PyDatabaseConfig {
         sslmode: Option<String>,
         sslrootcert: Option<String>,
     ) -> Self {
+        // Percent-encode the parts: a password containing `@`, `:` or `/`
+        // broke the URL, and `?sslmode=disable` in a value could inject
+        // connection parameters.
+        let enc = |v: &str| urlencoding::encode(v).into_owned();
+        let (user, database) = (enc(user), enc(database));
         let url = if let Some(pw) = password {
+            let pw = enc(&pw);
             format!("postgresql://{user}:{pw}@{host}:{port}/{database}")
         } else {
             format!("postgresql://{user}@{host}:{port}/{database}")
@@ -2716,12 +2831,57 @@ fn graphql_plan(
     json::json_to_python(py, &value)
 }
 
+/// The Redis URL with `RedisConfig.tls`, `password` and `database` applied.
+/// Values already present in the URL win; a conflict (`tls=True` with an
+/// explicit `redis://`... is upgraded, never downgraded).
+fn redis_effective_url(config: &PyRedisConfig) -> PyResult<String> {
+    let mut url = config.url.trim().to_string();
+    let Some(scheme_end) = url.find("://") else {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "RedisConfig.url must look like redis://host:port[/db]",
+        ));
+    };
+    if config.tls && url[..scheme_end].eq_ignore_ascii_case("redis") {
+        url = format!("rediss{}", &url[scheme_end..]);
+    }
+    let auth_start = url.find("://").map(|i| i + 3).unwrap_or(0);
+    let auth_end = url[auth_start..]
+        .find(['/', '?', '#'])
+        .map(|i| auth_start + i)
+        .unwrap_or(url.len());
+    if let Some(ref password) = config.password {
+        if !url[auth_start..auth_end].contains('@') {
+            url.insert_str(auth_start, &format!(":{}@", urlencoding::encode(password)));
+        }
+    }
+    if config.database != 0 {
+        let auth_end = url[auth_start..]
+            .find(['/', '?', '#'])
+            .map(|i| auth_start + i)
+            .unwrap_or(url.len());
+        let rest = &url[auth_end..];
+        let has_db = rest.starts_with('/') && rest.len() > 1 && !rest[1..].starts_with(['?', '#']);
+        if !has_db {
+            let tail = rest.trim_start_matches('/').to_string();
+            url.truncate(auth_end);
+            url.push_str(&format!("/{}", config.database));
+            if !tail.is_empty() {
+                url.push_str(&tail);
+            }
+        }
+    }
+    Ok(url)
+}
+
 #[pymodule]
 fn _cello(_py: Python<'_>, m: &PyModule) -> PyResult<()> {
+    // v1.5.0 - Agent SDK native core
+    agent::register(_py, m)?;
     // Core classes
     m.add_class::<Cello>()?;
     m.add_class::<request::Request>()?;
     m.add_class::<response::Response>()?;
+    m.add_class::<response::channel::StreamWriter>()?;
     m.add_class::<middleware::session::PySession>()?;
 
     // Blueprint

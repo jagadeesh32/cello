@@ -165,7 +165,7 @@ Serve static files from a directory.
 from cello import StaticFilesConfig
 
 app.enable_static_files(StaticFilesConfig(
-    directory="./static",
+    root="./static",
     prefix="/static",
 ))
 ```

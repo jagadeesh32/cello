@@ -9,6 +9,25 @@ All notable changes to the Cello Framework are documented here. Each version lin
 
 ---
 
+## v1.5.0 -- Native Agents
+
+Adds the Agent SDK (preview), live streaming responses and MCP. Additive only. See [v1.5.0](v1.5.0.md) for details and where it departs from the [plan](v1.5.0-plan.md).
+
+**Agent SDK (`cello.agent`, preview):**
+- Native provider clients (Anthropic Messages, OpenAI Chat Completions and compatible servers): streaming, SSE parsing, tool-argument assembly and retries with backoff in Rust, no GIL held
+- `@tool`: JSON Schema from type hints and docstrings; arguments validated natively before the tool runs
+- Agent loop: parallel tool calls, `Budget`, structured output (`output=`), tool errors returned to the model
+- Tool `guards=`, `requires_confirmation=True` with approve/deny, `ToolDenied`, timeouts, result size limits
+- `agent.run()`, `agent.events()`, `agent.stream()` (live SSE)
+- Memory: `InMemoryStore`, `RedisStore`, `PostgresStore`; thread id kept in the session
+- MCP: `app.enable_mcp()` server and `MCPClient`
+- OpenTelemetry spans (optional), `agent.stats`; `cello.agent.testing.FakeProvider`
+
+**Streaming:**
+- `Response.stream_channel()` / `StreamWriter`: chunks sent as written, bounded, disconnect-aware; compression/ETag/cache skip streamed bodies
+
+---
+
 ## v1.4.1 -- Review Fixes
 
 Security and correctness fixes from the 1.4.0 review. See [v1.4.1](v1.4.1.md) for details and the list of deliberate behavior changes.

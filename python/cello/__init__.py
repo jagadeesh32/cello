@@ -163,6 +163,7 @@ from cello._cello import (
     Response,
     SseEvent,
     SseStream,
+    StreamWriter,
     UploadedFile,
     Cello,
     WebSocket,
@@ -306,12 +307,21 @@ def validate_rate_limit_config(config: RateLimitConfig) -> RateLimitConfig:
     Raises:
         ValueError: If the config has invalid values.
     """
-    max_requests = getattr(config, "max_requests", None)
-    if max_requests is not None and max_requests <= 0:
-        raise ValueError("RateLimitConfig: 'max_requests' must be positive")
+    # ``capacity`` is the request budget (``sliding_window(max_requests=...)``
+    # stores it there); ``max_requests`` does not exist on RateLimitConfig.
+    capacity = getattr(config, "capacity", None)
+    if capacity is not None and capacity <= 0:
+        raise ValueError("RateLimitConfig: 'capacity' must be positive")
+    algorithm = str(getattr(config, "algorithm", "") or "").lower()
+    refill_rate = getattr(config, "refill_rate", None)
+    if algorithm in ("token_bucket", "adaptive") and refill_rate is not None and refill_rate <= 0:
+        raise ValueError("RateLimitConfig: 'refill_rate' must be positive")
     window_secs = getattr(config, "window_secs", None)
     if window_secs is not None and window_secs <= 0:
         raise ValueError("RateLimitConfig: 'window_secs' must be positive")
+    min_capacity = getattr(config, "min_capacity", None)
+    if min_capacity is not None and capacity is not None and min_capacity > capacity:
+        raise ValueError("RateLimitConfig: 'min_capacity' must not exceed 'capacity'")
     return config
 
 
@@ -346,6 +356,7 @@ __all__ = [
     "WebSocketMessage",
     "SseEvent",
     "SseStream",
+    "StreamWriter",
     "FormData",
     "UploadedFile",
     # Advanced Configuration
@@ -426,7 +437,7 @@ __all__ = [
     "validate_rate_limit_config",
     "validate_tls_config",
 ]
-__version__ = "1.4.1"
+__version__ = "1.5.0"
 
 
 class Blueprint:
@@ -445,6 +456,57 @@ class Blueprint:
             name: Optional name for the blueprint
         """
         self._bp = _RustBlueprint(prefix, name)
+        # The App this blueprint was registered on (set by register_blueprint),
+        # read at call time so handlers get request.database / request.redis.
+        self._owner = None
+        self._children: list = []
+        # id(registered handler) -> (original function, body model), so the
+        # App can document blueprint routes in /openapi.json.
+        self._route_meta: dict = {}
+
+    def _record(self, wrapped, func, body=None):
+        self._route_meta[id(wrapped)] = (wrapped, func, body)
+        return wrapped
+
+    def _all_route_meta(self) -> dict:
+        meta = dict(self._route_meta)
+        for child in self._children:
+            meta.update(child._all_route_meta())
+        return meta
+
+    def _attach(self, app) -> None:
+        self._owner = app
+        for child in self._children:
+            child._attach(app)
+
+    def _inject(self, func):
+        """Wrap ``func`` so ``request.database`` / ``request.redis`` are set,
+        like on routes registered directly on the App."""
+        import functools
+        import inspect
+        bp = self
+
+        def _do(request):
+            app = bp._owner
+            if app is None:
+                return
+            if app._redis is not None:
+                request._inject_redis(app._redis)
+            if app._database is not None:
+                request._inject_database(app._database)
+
+        if inspect.iscoroutinefunction(func):
+            @functools.wraps(func)
+            async def async_wrapper(request, *args, **kwargs):
+                _do(request)
+                return await func(request, *args, **kwargs)
+            return async_wrapper
+
+        @functools.wraps(func)
+        def sync_wrapper(request, *args, **kwargs):
+            _do(request)
+            return func(request, *args, **kwargs)
+        return sync_wrapper
 
     @property
     def prefix(self) -> str:
@@ -459,46 +521,49 @@ class Blueprint:
     def get(self, path: str, guards: list = None, body: type = None, blocking: bool = None):
         """Register a GET route."""
         def decorator(func):
-            wrapped = _mark_blocking(_apply_guards(_validate_wrap(func, body), guards), blocking)
+            wrapped = _mark_blocking(_apply_guards(_validate_wrap(self._inject(func), body), guards), blocking)
             self._bp.get(path, wrapped)
-            return wrapped
+            return self._record(wrapped, func, body)
         return decorator
 
     def post(self, path: str, guards: list = None, body: type = None, blocking: bool = None):
         """Register a POST route."""
         def decorator(func):
-            wrapped = _mark_blocking(_apply_guards(_validate_wrap(func, body), guards), blocking)
+            wrapped = _mark_blocking(_apply_guards(_validate_wrap(self._inject(func), body), guards), blocking)
             self._bp.post(path, wrapped)
-            return wrapped
+            return self._record(wrapped, func, body)
         return decorator
 
     def put(self, path: str, guards: list = None, body: type = None, blocking: bool = None):
         """Register a PUT route."""
         def decorator(func):
-            wrapped = _mark_blocking(_apply_guards(_validate_wrap(func, body), guards), blocking)
+            wrapped = _mark_blocking(_apply_guards(_validate_wrap(self._inject(func), body), guards), blocking)
             self._bp.put(path, wrapped)
-            return wrapped
+            return self._record(wrapped, func, body)
         return decorator
 
     def delete(self, path: str, guards: list = None, body: type = None, blocking: bool = None):
         """Register a DELETE route."""
         def decorator(func):
-            wrapped = _mark_blocking(_apply_guards(_validate_wrap(func, body), guards), blocking)
+            wrapped = _mark_blocking(_apply_guards(_validate_wrap(self._inject(func), body), guards), blocking)
             self._bp.delete(path, wrapped)
-            return wrapped
+            return self._record(wrapped, func, body)
         return decorator
 
     def patch(self, path: str, guards: list = None, body: type = None, blocking: bool = None):
         """Register a PATCH route."""
         def decorator(func):
-            wrapped = _mark_blocking(_apply_guards(_validate_wrap(func, body), guards), blocking)
+            wrapped = _mark_blocking(_apply_guards(_validate_wrap(self._inject(func), body), guards), blocking)
             self._bp.patch(path, wrapped)
-            return wrapped
+            return self._record(wrapped, func, body)
         return decorator
 
     def register(self, blueprint: "Blueprint"):
         """Register a nested blueprint."""
         self._bp.register(blueprint._bp)
+        self._children.append(blueprint)
+        if self._owner is not None:
+            blueprint._attach(self._owner)
 
     def get_all_routes(self):
         """Get all routes including from nested blueprints."""
@@ -517,6 +582,26 @@ def _worker_process_entry():
     pass
 
 
+def _native_config(config, native_cls):
+    """``config`` as an instance of the native (Rust) config class.
+
+    The ``cello.cqrs`` / ``cello.saga`` / ``cello.messaging`` /
+    ``cello.eventsourcing`` modules define pure-Python config classes with the
+    same names as the native ones; passing one of those to ``app.enable_*``
+    raised ``TypeError: 'CqrsConfig' object cannot be converted to 'CqrsConfig'``.
+    Matching attributes are copied over.
+    """
+    if config is None or isinstance(config, native_cls):
+        return config
+    import inspect
+    try:
+        params = inspect.signature(native_cls).parameters
+    except (TypeError, ValueError):
+        return config
+    kwargs = {name: getattr(config, name) for name in params if hasattr(config, name)}
+    return native_cls(**kwargs)
+
+
 def _apply_guards(handler, guards):
     """Wrap a handler with guard checks if guards are provided.
 
@@ -528,18 +613,28 @@ def _apply_guards(handler, guards):
 
     import functools
     import inspect
-    from .guards import verify_guards
+    from .guards import (
+        GuardError, averify_guards, guard_error_response, verify_guards,
+    )
 
+    # A rejection must answer 401/403 here: an exception escaping the handler
+    # would become a 500.
     if inspect.iscoroutinefunction(handler):
         @functools.wraps(handler)
         async def async_guard_wrapper(request, *args, **kwargs):
-            verify_guards(guards, request)
+            try:
+                await averify_guards(guards, request)
+            except GuardError as exc:
+                return guard_error_response(exc)
             return await handler(request, *args, **kwargs)
         return async_guard_wrapper
     else:
         @functools.wraps(handler)
         def guard_wrapper(request, *args, **kwargs):
-            verify_guards(guards, request)
+            try:
+                verify_guards(guards, request)
+            except GuardError as exc:
+                return guard_error_response(exc)
             return handler(request, *args, **kwargs)
         return guard_wrapper
 
@@ -593,15 +688,18 @@ class App:
     def _register_route(self, method: str, path: str, func, tags: list = None, summary: str = None, description: str = None, body: type = None):
         """Internal: Register a route and track metadata for OpenAPI."""
         # Extract docstring if no description provided
-        doc = func.__doc__ or ""
-        route_summary = summary or doc.split('\n')[0].strip() if doc else f"{method} {path}"
-        route_description = description or doc.strip() if doc else None
+        # Explicit summary/description win; otherwise the docstring. (The old
+        # ``summary or doc... if doc else ...`` parsed as ``(summary or ...) if
+        # doc else ...`` and dropped explicit values on docstring-less handlers.)
+        doc = (getattr(func, "__doc__", None) or "").strip()
+        route_summary = summary or (doc.split("\n")[0].strip() if doc else f"{method} {path}")
+        route_description = description or (doc or None)
         
         # Store route metadata
         self._routes.append({
             "method": method,
             "path": path,
-            "handler": func.__name__,
+            "handler": getattr(func, "__name__", "handler"),
             "summary": route_summary,
             "description": route_description,
             "tags": tags or [],
@@ -742,6 +840,8 @@ class App:
             wrapped = _mark_blocking(wrap_handler_with_validation(self._make_redis_aware(func)), blocking)
             for method in methods:
                 method_upper = method.upper()
+                if method_upper in ("GET", "POST", "PUT", "DELETE", "PATCH"):
+                    self._register_route(method_upper, path, func)
                 if method_upper == "GET":
                     self._app.get(path, wrapped)
                 elif method_upper == "POST":
@@ -767,6 +867,16 @@ class App:
             blueprint: Blueprint instance to register
         """
         self._app.register_blueprint(blueprint._bp)
+        blueprint._attach(self)
+        # Document the blueprint's routes (prefix applied, nested included).
+        meta = blueprint._all_route_meta()
+        for method, full_path, handler in blueprint.get_all_routes():
+            entry = meta.get(id(handler))
+            if entry is not None and entry[0] is handler:
+                _, func, body = entry
+            else:
+                func, body = handler, None
+            self._register_route(str(method).upper(), full_path, func, body=body)
 
     def enable_cors(self, origins: list = None):
         """
@@ -789,6 +899,34 @@ class App:
             min_size: Minimum response size to compress (default: 1024)
         """
         self._app.enable_compression(min_size)
+
+    def enable_static_files(self, config: "StaticFilesConfig"):
+        """
+        Serve files from a directory under a URL prefix (native Rust handler).
+
+        Path traversal is refused, ``index`` files and directory requests are
+        re-checked against the root, ETag / ``Cache-Control`` / precompressed
+        ``.gz`` / ``.br`` variants follow the config, and large files are
+        streamed. See docs/features/advanced/static-files.md.
+
+        Args:
+            config: A :class:`StaticFilesConfig`, e.g.
+                ``StaticFilesConfig("./public", prefix="/static")``.
+
+        Example:
+            from cello import App, StaticFilesConfig
+
+            app = App()
+            app.enable_static_files(
+                StaticFilesConfig("./public", prefix="/static", cache_control="30d")
+            )
+        """
+        if not isinstance(config, StaticFilesConfig):
+            raise TypeError(
+                "enable_static_files() expects a StaticFilesConfig, e.g. "
+                'StaticFilesConfig("./public", prefix="/static")'
+            )
+        self._app.enable_static_files(config)
 
     def enable_prometheus(self, endpoint: str = "/metrics", namespace: str = "cello", subsystem: str = "http"):
         """
@@ -951,16 +1089,17 @@ class App:
         """
         self._app.enable_session(config)
 
-    def enable_security_headers(self, strict: bool = False):
+    def enable_security_headers(self, strict: "bool | SecurityHeadersConfig" = False):
         """Enable security headers middleware (HSTS, X-Frame-Options, etc.).
 
         Args:
-            strict: Use stricter CSP and CORS settings (default: False).
+            strict: ``True`` for the strict preset, or a
+                :class:`SecurityHeadersConfig` for full control (default: False).
         """
         self._app.enable_security_headers(strict)
 
     def enable_csrf(self, cookie_name: str = None, header_name: str = None,
-                    allowed_origins: list = None):
+                    allowed_origins: list = None, safe_methods: list = None):
         """Enable CSRF protection middleware (double-submit cookie pattern).
 
         Args:
@@ -970,8 +1109,11 @@ class App:
             allowed_origins: Optional explicit allow-list of full origins
                 (e.g. ``["https://app.example.com"]``). When empty, requests are
                 validated as same-origin against the ``Host`` header.
+            safe_methods: Methods exempt from the token check (default
+                ``["GET", "HEAD", "OPTIONS"]``).
         """
-        self._app.enable_csrf(cookie_name, header_name, allowed_origins)
+        safe = None if safe_methods is None else [str(m).upper() for m in safe_methods]
+        self._app.enable_csrf(cookie_name, header_name, allowed_origins, safe)
 
     def enable_basic_auth(self, credentials: dict, realm: str = "Restricted"):
         """Enable HTTP Basic authentication middleware.
@@ -1025,6 +1167,7 @@ class App:
                 cookie_name=middleware.cookie_name,
                 header_name=middleware.header_name,
                 allowed_origins=getattr(middleware, "allowed_origins", None),
+                safe_methods=getattr(middleware, "safe_methods", None),
             )
         else:
             # Try SessionConfig (from cello._cello)
@@ -1034,7 +1177,7 @@ class App:
                     self.enable_session(middleware)
                     return
                 if isinstance(middleware, SecurityHeadersConfig):
-                    self.enable_security_headers()
+                    self.enable_security_headers(middleware)
                     return
             except ImportError:
                 pass
@@ -1194,7 +1337,7 @@ class App:
         """
         self._app.invalidate_cache(tags)
 
-    def enable_openapi(self, title: str = "Cello API", version: str = "1.4.1"):
+    def enable_openapi(self, title: str = "Cello API", version: str = "1.5.0"):
         """
         Enable OpenAPI documentation endpoints.
 
@@ -1205,9 +1348,10 @@ class App:
 
         Args:
             title: API title (default: "Cello API")
-            version: API version (default: "1.4.1")
+            version: API version (default: "1.5.0")
         """
         # Store for closure
+        import html as _html
         api_title = title
         api_version = version
 
@@ -1219,7 +1363,7 @@ class App:
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{api_title} - Swagger UI</title>
+    <title>{_html.escape(api_title)} - Swagger UI</title>
     <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5.9.0/swagger-ui.css" />
     <style>
         body {{ margin: 0; padding: 0; }}
@@ -1252,7 +1396,7 @@ class App:
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{api_title} - ReDoc</title>
+    <title>{_html.escape(api_title)} - ReDoc</title>
     <link href="https://fonts.googleapis.com/css?family=Montserrat:300,400,700|Roboto:300,400,700" rel="stylesheet">
     <style>body {{ margin: 0; padding: 0; }}</style>
 </head>
@@ -1406,6 +1550,9 @@ class App:
                 'DatabaseConfig(url="postgresql://user:pass@localhost:5432/mydb", pool_size=10)'
             )
         self._app.enable_database(config)
+        # Kept for tooling that needs the same connection settings
+        # (``cello migrate --app`` reuses the URL *and* the TLS options).
+        self._database_config = config
         # Expose the live native pool as app.database / request.database.
         self._database = self._app.database
 
@@ -1546,7 +1693,7 @@ class App:
         """
         if config is None:
             config = KafkaConfig()
-        self._app.enable_messaging(config)
+        self._app.enable_messaging(_native_config(config, KafkaConfig))
 
     def enable_rabbitmq(self, config: "RabbitMQConfig" = None):
         """
@@ -1566,7 +1713,7 @@ class App:
         """
         if config is None:
             config = RabbitMQConfig()
-        self._app.enable_rabbitmq(config)
+        self._app.enable_rabbitmq(_native_config(config, RabbitMQConfig))
 
     def enable_sqs(self, config: "SqsConfig" = None):
         """
@@ -1586,7 +1733,7 @@ class App:
         """
         if config is None:
             config = SqsConfig()
-        self._app.enable_sqs(config)
+        self._app.enable_sqs(_native_config(config, SqsConfig))
 
     # ========================================================================
     # End API Protocol Features
@@ -1621,7 +1768,7 @@ class App:
         """
         if config is None:
             config = EventSourcingConfig()
-        self._app.enable_event_sourcing(config)
+        self._app.enable_event_sourcing(_native_config(config, EventSourcingConfig))
         return self
 
     def enable_cqrs(self, config=None):
@@ -1650,7 +1797,7 @@ class App:
         """
         if config is None:
             config = CqrsConfig()
-        self._app.enable_cqrs(config)
+        self._app.enable_cqrs(_native_config(config, CqrsConfig))
         return self
 
     def enable_saga(self, config=None):
@@ -1679,7 +1826,7 @@ class App:
         """
         if config is None:
             config = SagaConfig()
-        self._app.enable_saga(config)
+        self._app.enable_saga(_native_config(config, SagaConfig))
         return self
 
     # ========================================================================
@@ -1731,6 +1878,41 @@ class App:
         """
         self._app.enable_health_checks(config)
 
+    def enable_mcp(self, path: str = "/mcp", tools=(), guards: list = None, **options):
+        """Serve tools over the Model Context Protocol (streamable HTTP).
+
+        Any MCP client (Claude, IDEs, other agents) can then list and call
+        them. ``guards`` protect the endpoint like any route; each tool's own
+        guards are checked too. Preview in 1.5.0.
+
+        Args:
+            path: Endpoint path (POST for JSON-RPC; GET returns 405).
+            tools: ``@tool`` functions (``cello.agent.tool``) or plain functions.
+            guards: Guards for the whole endpoint.
+            **options: ``name``, ``version``, ``instructions``,
+                ``allowed_origins``, ``allowed_hosts`` (Host names a browser
+                request may use; default localhost / 127.0.0.1 / [::1], which
+                blocks DNS rebinding), ``expose_tool_errors`` (default False:
+                callers get "Tool failed." instead of exception text),
+                ``tool_timeout``, ``max_result_chars``.
+
+        Returns:
+            dict: The registered tools by name.
+
+        Example:
+            from cello.agent import tool
+
+            @tool
+            def add(a: int, b: int) -> int:
+                \"\"\"Add two numbers.\"\"\"
+                return a + b
+
+            app.enable_mcp("/mcp", tools=[add])
+        """
+        from cello.agent import serve_mcp
+
+        return serve_mcp(self, path, tools=tools, guards=guards, **options)
+
     def enable_graphql(self, config: "GraphQLConfig" = None, schema=None):
         """
         Enable a GraphQL endpoint.
@@ -1777,9 +1959,22 @@ class App:
         if isinstance(schema, _Schema):
             engine = schema.build(**limits)
         elif isinstance(schema, _GraphQL):
+            # The engine may carry its own limits: keep the stricter of the
+            # two instead of overwriting them with the config's (a default
+            # GraphQLConfig used to lift an engine's max_depth=3 back to 10,
+            # or turn its introspection off/on behind the caller's back).
             engine = schema
-            for name, value in limits.items():
-                setattr(engine, name, value)
+
+            def _stricter(a, b):
+                if a is None:
+                    return b
+                if b is None:
+                    return a
+                return min(a, b)
+
+            engine.max_depth = _stricter(engine.max_depth, limits["max_depth"])
+            engine.max_complexity = _stricter(engine.max_complexity, limits["max_complexity"])
+            engine.introspection = bool(engine.introspection and limits["introspection"])
         else:
             raise TypeError("schema must be a cello.graphql.Schema or cello.graphql.GraphQL")
 
@@ -1875,7 +2070,6 @@ class App:
         """
         import sys
         import os
-        import argparse
         import subprocess
         import time
 
@@ -1899,33 +2093,27 @@ class App:
         env_explicit = env is not None
         debug_flag = False
 
-        # Parse CLI arguments (only if running as main script)
-        if "unittest" not in sys.modules:
-            parser = argparse.ArgumentParser(description="Cello Web Server", add_help=False)
-            parser.add_argument("--host", default=host)
-            parser.add_argument("--port", type=int, default=port)
-            parser.add_argument("--env", default=None)
-            parser.add_argument("--debug", action="store_true")
-            parser.add_argument("--reload", action="store_true")
-            parser.add_argument("--workers", type=int, default=workers,
-                                help="Number of worker processes (default: CPU count)")
-            parser.add_argument("--no-logs", action="store_true")
-
-            # Use parse_known_args to avoid conflicts
-            args, _ = parser.parse_known_args()
-
-            # Update configuration from CLI
-            host = args.host
-            port = args.port
-            if env is None and args.env is not None:
+        # Parse CLI arguments (only when running as a script: under a test
+        # runner sys.argv holds the runner's flags). A flag given on the
+        # command line overrides the corresponding run() argument; one that
+        # is not given leaves the argument alone.
+        if "unittest" not in sys.modules and "pytest" not in sys.modules:
+            args = _parse_run_cli(sys.argv[1:])
+            if args.host is not None:
+                host = args.host
+            if args.port is not None:
+                port = args.port
+            if args.env is not None:
                 env = args.env
                 env_explicit = True
-            if workers is None: workers = args.workers
-            if reload is False and args.reload: reload = True
-            debug_flag = args.debug
-
-            # Logs logic: CLI --no-logs disables it
-            if logs is None and args.no_logs:
+            if args.workers is not None:
+                workers = args.workers
+            if args.reload:
+                reload = True
+            if args.debug:
+                debug = True
+                debug_flag = True
+            if args.no_logs:
                 logs = False
 
         if env is None and os.environ.get("CELLO_ENV"):
@@ -1959,15 +2147,32 @@ class App:
                     env={**os.environ, "CELLO_RUN_MAIN": "true"}
                 )
                 try:
-                    # Wait for process or file change
-                    self._watch_files(p)
+                    # Wait for process exit or a file change
+                    reason = self._watch_files(p)
                 except KeyboardInterrupt:
                     p.terminate()
                     sys.exit(0)
 
+                if reason == "exited":
+                    if p.returncode == 0:
+                        sys.exit(0)
+                    # A crash (syntax error, failed import, port in use) is not
+                    # restarted in a loop: wait until the code changes.
+                    print(f"💥 Server exited with code {p.returncode}; "
+                          "waiting for a file change to restart...")
+                    try:
+                        _wait_for_reload_change()
+                    except KeyboardInterrupt:
+                        sys.exit(0)
+                    continue
+
                 print("🔄 Reloading...")
                 p.terminate()
-                p.wait()
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
                 time.sleep(0.5)
 
         # Unhandled handler errors are described to the client only in debug mode;
@@ -2092,7 +2297,34 @@ class App:
 
         print(f"    \033[32m➜\033[0m  \033[1mMode:\033[0m      SO_REUSEPORT (kernel load balancing)")
 
+        import time
+
         child_pids = []
+        stopping = False
+        stop_requested_at = None
+
+        def _stop(signum=None, frame=None):
+            nonlocal stopping, stop_requested_at
+            if not stopping:
+                stopping = True
+                stop_requested_at = time.monotonic()
+            for pid in child_pids:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+
+        # Handlers are installed *before* forking, with SIGINT/SIGTERM blocked
+        # while the workers are created: a signal arriving mid-startup is
+        # delivered to the supervisor once every pid is known (it used to be
+        # able to kill the parent before the handlers existed, orphaning the
+        # workers already forked).
+        stop_signals = {signal.SIGINT, signal.SIGTERM}
+        signal.signal(signal.SIGINT, _stop)
+        signal.signal(signal.SIGTERM, _stop)
+        can_mask = hasattr(signal, "pthread_sigmask")
+        if can_mask:
+            signal.pthread_sigmask(signal.SIG_BLOCK, stop_signals)
 
         for i in range(workers):
             pid = os.fork()
@@ -2102,6 +2334,8 @@ class App:
                 try:
                     signal.signal(signal.SIGINT, signal.SIG_DFL)
                     signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                    if can_mask:
+                        signal.pthread_sigmask(signal.SIG_UNBLOCK, stop_signals)
                     self._app._reset_after_fork()
                     self._app.run(host, port, None)
                 except (KeyboardInterrupt, SystemExit):
@@ -2114,32 +2348,14 @@ class App:
             else:
                 child_pids.append(pid)
 
-        stopping = False
+        if can_mask:
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, stop_signals)
 
-        def _stop(signum=None, frame=None):
-            nonlocal stopping
-            stopping = True
-            for pid in child_pids:
-                try:
-                    os.kill(pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-
-        signal.signal(signal.SIGINT, _stop)
-        signal.signal(signal.SIGTERM, _stop)
-
-        # Supervise: wait for every worker to exit.
-        remaining = set(child_pids)
-        while remaining:
-            try:
-                pid, _status = os.wait()
-            except ChildProcessError:
-                break
-            except InterruptedError:
-                continue
-            remaining.discard(pid)
-            if not stopping and remaining:
-                print(f"[cello] worker {pid} exited", file=sys.stderr)
+        try:
+            grace = float(os.environ.get("CELLO_SHUTDOWN_TIMEOUT", "10"))
+        except ValueError:
+            grace = 10.0
+        _supervise_workers(child_pids, lambda: stop_requested_at, grace)
 
     def _run_multiprocess_spawn(self, host: str, port: int, workers: int,
                                 debug: bool = False, logs: bool = False):
@@ -2213,43 +2429,17 @@ class App:
                 except subprocess.TimeoutExpired:
                     p.kill()
 
-    def _watch_files(self, process):
-        import os
+    def _watch_files(self, process, interval: float = 1.0) -> str:
+        """Block until a watched file is added, removed or modified
+        (``"changed"``) or ``process`` exits (``"exited"``)."""
         import time
 
-        mtimes = {}
-
-        def get_mtimes():
-            changes = False
-            for root, dirs, files in os.walk(os.getcwd()):
-                # Prune in place: hidden dirs (.git, .venv, .tox, …), caches and
-                # build/dependency trees can hold tens of thousands of files.
-                dirs[:] = [
-                    d for d in dirs
-                    if not d.startswith(".") and d not in _RELOAD_SKIP_DIRS
-                ]
-
-                for file in files:
-                    if file.endswith(".py"):
-                        path = os.path.join(root, file)
-                        try:
-                            mtime = os.stat(path).st_mtime
-                            if path not in mtimes:
-                                mtimes[path] = mtime
-                            elif mtimes[path] != mtime:
-                                mtimes[path] = mtime
-                                return True
-                        except OSError:
-                            pass
-            return False
-
-        # Initial scan
-        get_mtimes()
-
+        base = _reload_snapshot()
         while process.poll() is None:
-            if get_mtimes():
-                return
-            time.sleep(1)
+            time.sleep(interval)
+            if _reload_snapshot() != base:
+                return "changed"
+        return "exited"
 
 
 # Directories the hot-reload watcher never descends into.
@@ -2257,6 +2447,97 @@ _RELOAD_SKIP_DIRS = frozenset({
     "__pycache__", "target", "node_modules", "venv", "env", "build", "dist",
     "site-packages", "htmlcov",
 })
+
+
+def _parse_run_cli(argv):
+    """The ``App.run`` command-line flags in ``argv`` (unknown ones ignored);
+    each is ``None`` / ``False`` when not given."""
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Cello Web Server", add_help=False)
+    parser.add_argument("--host", default=None)
+    parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--env", default=None)
+    parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--reload", action="store_true")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="Number of worker processes (default: CPU count)")
+    parser.add_argument("--no-logs", action="store_true")
+    args, _ = parser.parse_known_args(list(argv))
+    return args
+
+
+def _reload_snapshot(root: str = None) -> dict:
+    """``{path: mtime}`` of every watched ``.py`` file under ``root`` (default:
+    the working directory). Comparing two snapshots detects added, removed
+    and modified files alike."""
+    import os
+
+    snap = {}
+    for dirpath, dirs, files in os.walk(root or os.getcwd()):
+        # Prune in place: hidden dirs (.git, .venv, .tox, …), caches and
+        # build/dependency trees can hold tens of thousands of files.
+        dirs[:] = [
+            d for d in dirs
+            if not d.startswith(".") and d not in _RELOAD_SKIP_DIRS
+        ]
+        for name in files:
+            if name.endswith(".py"):
+                path = os.path.join(dirpath, name)
+                try:
+                    snap[path] = os.stat(path).st_mtime_ns
+                except OSError:
+                    pass
+    return snap
+
+
+def _wait_for_reload_change(interval: float = 1.0, root: str = None) -> None:
+    """Block until the watched files differ from now."""
+    import time
+
+    base = _reload_snapshot(root)
+    while _reload_snapshot(root) == base:
+        time.sleep(interval)
+
+
+def _supervise_workers(child_pids, stop_requested_at, grace: float,
+                       poll: float = 0.1) -> None:
+    """Wait for the given worker pids only (``waitpid`` per pid, so unrelated
+    children of the process are never reaped). Once a stop was requested
+    (``stop_requested_at()`` returns its ``time.monotonic()``), workers still
+    alive after ``grace`` seconds get ``SIGKILL``."""
+    import os
+    import signal
+    import sys
+    import time
+
+    remaining = set(child_pids)
+    killed = False
+    while remaining:
+        for pid in list(remaining):
+            try:
+                done, _status = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                done = pid
+            except InterruptedError:
+                continue
+            if done:
+                remaining.discard(pid)
+                if stop_requested_at() is None and remaining:
+                    print(f"[cello] worker {pid} exited", file=sys.stderr)
+        if not remaining:
+            break
+        started = stop_requested_at()
+        if started is not None and not killed and time.monotonic() - started > grace:
+            killed = True
+            for pid in remaining:
+                print(f"[cello] worker {pid} did not stop within {grace:g}s; killing it",
+                      file=sys.stderr)
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        time.sleep(poll)
 
 
 class Depends:
@@ -2271,6 +2552,23 @@ class Depends:
 
     def __init__(self, dependency: str):
         self.dependency = dependency
+
+
+async def _run_returned_querysets(value):
+    """A returned QuerySet (alone, or as a dict value) replaced by its rows as
+    ``RawJSON``, so the value can be wrapped in a ``Response`` by ``@cache``."""
+    try:
+        from cello.orm import QuerySet
+    except Exception:  # pragma: no cover - orm unavailable
+        return value
+    if isinstance(value, QuerySet):
+        return await value.json()
+    if isinstance(value, dict) and any(isinstance(v, QuerySet) for v in value.values()):
+        out = {}
+        for k, v in value.items():
+            out[k] = await v.json() if isinstance(v, QuerySet) else v
+        return out
+    return value
 
 
 def cache(ttl: int = None, tags: list = None):
@@ -2290,12 +2588,20 @@ def cache(ttl: int = None, tags: list = None):
     def _set_cache_headers(response):
         """Apply cache headers to a Response object."""
         if not isinstance(response, Response):
-            if isinstance(response, dict):
-                response = Response.json(response)
-            elif isinstance(response, str):
+            if isinstance(response, str):
                 response = Response.text(response)
-            elif isinstance(response, bytes):
-                response = Response.binary(response)
+            elif isinstance(response, (bytes, bytearray)):
+                response = Response.binary(bytes(response))
+            else:
+                # dict, list, primitives, Model instances, RawJSON: the same
+                # native serializer the handler return value would get. (Only
+                # dict/str/bytes used to be wrapped; anything else lost the
+                # cache headers.) A value it cannot encode here (an unawaited
+                # QuerySet in a sync handler) is returned unchanged.
+                try:
+                    response = Response.json(response)
+                except Exception:
+                    return response
 
         if isinstance(response, Response):
             if ttl is not None:
@@ -2313,7 +2619,7 @@ def cache(ttl: int = None, tags: list = None):
             @wraps(func)
             async def async_wrapper(*args, **kwargs):
                 response = await func(*args, **kwargs)
-                return _set_cache_headers(response)
+                return _set_cache_headers(await _run_returned_querysets(response))
             return async_wrapper
         else:
             @wraps(func)

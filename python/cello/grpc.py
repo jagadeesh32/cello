@@ -117,15 +117,14 @@ def grpc_method(func: Callable = None, *, stream: bool = False) -> Callable:
                 yield {"chunk": 2}
     """
     def decorator(fn: Callable) -> Callable:
-        @wraps(fn)
-        def wrapper(*args, **kwargs):
-            return fn(*args, **kwargs)
-
-        # Attach gRPC metadata to the function
-        wrapper._grpc_method = True
-        wrapper._grpc_method_name = fn.__name__
-        wrapper._grpc_stream = stream
-        return wrapper
+        # The metadata goes on the function itself: a plain ``def wrapper``
+        # turned ``async def`` methods and (async) generators into ordinary
+        # functions, so ``inspect.iscoroutinefunction`` / ``isasyncgenfunction``
+        # checks on the handler failed.
+        fn._grpc_method = True
+        fn._grpc_method_name = fn.__name__
+        fn._grpc_stream = stream
+        return fn
 
     if func is not None:
         # Called without parentheses: @grpc_method

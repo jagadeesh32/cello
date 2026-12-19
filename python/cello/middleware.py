@@ -127,7 +127,11 @@ class CsrfConfig:
     ) -> None:
         self.cookie_name = cookie_name
         self.header_name = header_name
-        self.safe_methods = safe_methods or ["GET", "HEAD", "OPTIONS"]
+        # ``is None``: an explicit empty list (protect every method) is kept.
+        self.safe_methods = (
+            ["GET", "HEAD", "OPTIONS"] if safe_methods is None
+            else [str(m).upper() for m in safe_methods]
+        )
         # Explicit full-origin allow-list for cross-origin CSRF validation. When
         # empty, requests are validated as same-origin against the Host header.
         self.allowed_origins = allowed_origins or []
@@ -161,7 +165,8 @@ class AdaptiveRateLimitConfig:
         return RateLimitConfig.adaptive(
             capacity=self.capacity,
             refill_rate=self.refill_rate,
-            min_capacity=self.min_capacity or self.capacity // 2,
+            # ``is None``: an explicit ``min_capacity=0`` is kept.
+            min_capacity=self.capacity // 2 if self.min_capacity is None else self.min_capacity,
             error_threshold=self.error_threshold,
         )
 

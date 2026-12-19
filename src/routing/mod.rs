@@ -269,6 +269,9 @@ pub struct AdvancedRouteMatch {
     pub metadata: RouteMetadata,
 }
 
+/// One method's routes: (matchit pattern, routes by priority).
+type MethodRoutes = Vec<(String, Vec<RouteMetadata>)>;
+
 /// Advanced router with constraints, versioning, and header matching.
 pub struct AdvancedRouter {
     /// Per-method routers.
@@ -277,6 +280,9 @@ pub struct AdvancedRouter {
     static_routes: RwLock<HashMap<(String, String), RouteMetadata>>,
     /// Catch-all handler.
     catch_all: RwLock<Option<RouteMetadata>>,
+    /// Every route per method as (matchit pattern, routes by priority); the
+    /// per-method routers are rebuilt from it.
+    route_table: RwLock<HashMap<String, MethodRoutes>>,
     /// Whether routes have been compiled.
     is_compiled: RwLock<bool>,
     /// Constraint registry for reuse.
@@ -290,6 +296,7 @@ impl AdvancedRouter {
             method_routers: RwLock::new(HashMap::new()),
             static_routes: RwLock::new(HashMap::new()),
             catch_all: RwLock::new(None),
+            route_table: RwLock::new(HashMap::new()),
             is_compiled: RwLock::new(false),
             constraint_registry: Arc::new(ConstraintRegistry::new()),
         }
@@ -310,47 +317,29 @@ impl AdvancedRouter {
         let method = method.to_uppercase();
         let matchit_path = self.convert_path(path);
 
-        let mut routers = self.method_routers.write();
-
-        // We need to check if this path already exists
-        // If it does, we need to rebuild the router with the updated routes
-        let existing_routes = {
-            let router = routers.get(&method);
-            if let Some(r) = router {
-                if let Ok(existing) = r.at(&matchit_path) {
-                    Some(existing.value.clone())
-                } else {
-                    None
-                }
-            } else {
-                None
+        // matchit cannot update a route, and looking the pattern up with
+        // `at()` matched it as a URL (so a second route on `/users/:id` was
+        // silently dropped and genuine conflicts were ignored). Keep every
+        // route per (method, pattern) and rebuild that method's router.
+        let mut table = self.route_table.write();
+        let entries = table.entry(method.clone()).or_default();
+        let previous = entries.clone();
+        match entries.iter_mut().find(|(p, _)| *p == matchit_path) {
+            Some((_, routes)) => {
+                routes.push(metadata);
+                // Highest priority first (stable for equal priorities).
+                routes.sort_by(|a, b| b.priority.cmp(&a.priority));
             }
-        };
-
-        if let Some(mut routes) = existing_routes {
-            // Append to existing routes and rebuild
-            routes.push(metadata);
-            // Sort by priority (descending)
-            routes.sort_by(|a, b| b.priority.cmp(&a.priority));
-
-            // Remove the old router and create a new one
-            // Since matchit doesn't support updating, we store routes in the value directly
-            // Note: For simplicity, we just insert and let matchit handle duplicates
-            // In practice, you might need to rebuild the entire router
-            let router = routers.entry(method.clone()).or_default();
-
-            // Unfortunately matchit doesn't support updating values
-            // So we have to accept that this will fail if path already exists
-            // A proper implementation would track all routes separately
-            let _ = router.insert(&matchit_path, routes);
-        } else {
-            // Insert new route
-            let router = routers.entry(method.clone()).or_default();
-
-            router
-                .insert(&matchit_path, vec![metadata])
-                .map_err(|e| e.to_string())?;
+            None => entries.push((matchit_path, vec![metadata])),
         }
+        let mut router = MatchitRouter::new();
+        for (pattern, routes) in entries.iter() {
+            if let Err(e) = router.insert(pattern.clone(), routes.clone()) {
+                *entries = previous;
+                return Err(e.to_string());
+            }
+        }
+        self.method_routers.write().insert(method, router);
 
         // Mark as not compiled
         *self.is_compiled.write() = false;
@@ -501,6 +490,7 @@ impl Clone for AdvancedRouter {
             method_routers: RwLock::new(self.method_routers.read().clone()),
             static_routes: RwLock::new(self.static_routes.read().clone()),
             catch_all: RwLock::new(self.catch_all.read().clone()),
+            route_table: RwLock::new(self.route_table.read().clone()),
             is_compiled: RwLock::new(*self.is_compiled.read()),
             constraint_registry: Arc::clone(&self.constraint_registry),
         }
@@ -614,6 +604,28 @@ mod tests {
 
         let matcher = HeaderMatcher::accept("xml");
         assert!(!matcher.matches(&headers));
+    }
+
+    #[test]
+    fn test_add_route_same_pattern_and_conflicts() {
+        let router = AdvancedRouter::new();
+        let mut low = RouteMetadata::new(1);
+        low.priority = 0;
+        let mut high = RouteMetadata::new(2);
+        high.priority = 10;
+        router.add_route("GET", "/users/{id}", low).unwrap();
+        router.add_route("GET", "/users/{id:int}", high).unwrap();
+        let m = router
+            .match_route("GET", "/users/5", &HashMap::new(), None)
+            .unwrap();
+        assert_eq!(m.handler_id, 2);
+        // A real conflict is reported, and the router keeps working.
+        assert!(router
+            .add_route("GET", "/users/{name}", RouteMetadata::new(3))
+            .is_err());
+        assert!(router
+            .match_route("GET", "/users/5", &HashMap::new(), None)
+            .is_some());
     }
 
     #[test]

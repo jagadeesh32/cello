@@ -144,6 +144,33 @@ class FieldError(ValueError):
 _ON_DELETE_ACTIONS = {"CASCADE", "RESTRICT", "SET NULL", "SET DEFAULT", "NO ACTION"}
 
 
+def _number_placeholders(frag: str, idx: int):
+    """Replace each ``?`` parameter marker in ``frag`` with ``$idx``, ``$idx+1``...
+
+    Markers inside quoted identifiers (``"active?"``, from a ``db_column``) or
+    string literals are left alone: a plain ``split("?")`` would turn
+    ``"active?" = ?`` into ``"active$1" = $2``. Doubled quotes (``""`` / ``''``)
+    are the only escapes in either context, so toggling on every quote is exact.
+    Returns ``(sql, next_idx)``.
+    """
+    if "?" not in frag:
+        return frag, idx
+    out = []
+    quote = None
+    for ch in frag:
+        if quote is not None:
+            if ch == quote:
+                quote = None
+        elif ch == '"' or ch == "'":
+            quote = ch
+        elif ch == "?":
+            out.append(f"${idx}")
+            idx += 1
+            continue
+        out.append(ch)
+    return "".join(out), idx
+
+
 # ── Fields ────────────────────────────────────────────────────────────────────
 
 class Field:
@@ -216,6 +243,14 @@ class BooleanField(Field):
 
 class CharField(Field):
     def __init__(self, max_length: int = 255, **kwargs):
+        # VARCHAR(n) needs 1 <= n <= 10485760 (Postgres); a bad length used to
+        # surface only as a DDL error (or, for 0/negative, an unusable column).
+        if (isinstance(max_length, bool) or not isinstance(max_length, int)
+                or not 1 <= max_length <= 10_485_760):
+            raise ValueError(
+                f"CharField max_length must be an integer between 1 and "
+                f"10485760, got {max_length!r}"
+            )
         self.max_length = max_length
         super().__init__(**kwargs)
 
@@ -384,7 +419,10 @@ def _field_descriptor(field: Field) -> dict:
         "max_length": getattr(field, "max_length", None),
         "default": _ddl_default(field),
         "default_now": field.default is _NOW,
-        "auto": isinstance(field, AutoField),
+        # Database-generated: AutoField, or any SERIAL/BIGSERIAL/... column
+        # (e.g. a custom ``BigAutoField``). ``body=`` validation ignores a
+        # client-sent value for it (no primary-key mass assignment).
+        "auto": isinstance(field, AutoField) or _serial(field),
         "auto_now_add": bool(getattr(field, "auto_now_add", False)),
         "write_only": bool(getattr(field, "write_only", False)),
         "read_only": bool(getattr(field, "read_only", False)),
@@ -547,7 +585,9 @@ def _fk_setattr(self, name, value):
     else:  # assigning the id column directly
         d[col] = value
         cached = d.get(fname)
-        if isinstance(cached, Model) and _pk_of(cached) != value:
+        # Keep an assigned instance only while it is still the referenced row;
+        # otherwise ``<name>`` follows the id (no stale related object/id).
+        if not (isinstance(cached, Model) and _pk_of(cached) == value):
             d[fname] = value
 
 
@@ -632,8 +672,11 @@ class Model(metaclass=ModelMeta):
                 d[name] = value
                 d[fk_col] = ident
                 if fk_col in kwargs:
+                    # An explicit id wins; ``<name>`` follows it unless it is
+                    # an instance of that very row (``Book(author_id=42)``
+                    # gives ``book.author == 42``, like a loaded row).
                     d[fk_col] = kwargs[fk_col]
-                    if isinstance(value, Model) and ident != d[fk_col]:
+                    if not (isinstance(value, Model) and ident == d[fk_col]):
                         d[name] = d[fk_col]
 
     def __eq__(self, other):
@@ -1561,13 +1604,8 @@ class QuerySet:
         idx = start_index
         for frag, frag_params in self._where:
             if frag_params:
-                parts = frag.split("?")
-                out = [parts[0]]
-                for part in parts[1:]:
-                    out.append(f"${idx}")
-                    out.append(part)
-                    idx += 1
-                clauses.append("".join(out))
+                text, idx = _number_placeholders(frag, idx)
+                clauses.append(text)
                 params.extend(frag_params)
             else:
                 clauses.append(frag)

@@ -17,7 +17,8 @@ pub struct PyHttpResponse {
     #[pyo3(get)]
     pub status: u16,
     body: Vec<u8>,
-    hdrs: HashMap<String, String>,
+    /// Every response header in order (names lowercase); repeats kept.
+    hdrs: Vec<(String, String)>,
 }
 
 #[pymethods]
@@ -34,10 +35,21 @@ impl PyHttpResponse {
         String::from_utf8_lossy(&self.body).into_owned()
     }
 
-    /// Response headers as a plain dict.
+    /// Response headers as a plain dict (lowercase names). A repeated header
+    /// is joined with `", "` (as `requests` does) instead of keeping only
+    /// the last one; use `get_all()` for the separate values (`Set-Cookie`).
     #[getter]
     fn headers(&self) -> HashMap<String, String> {
-        self.hdrs.clone()
+        join_headers(&self.hdrs)
+    }
+
+    /// Every value of header `name` (case-insensitive), in order.
+    fn get_all(&self, name: &str) -> Vec<String> {
+        self.hdrs
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+            .collect()
     }
 
     /// Parse response body as JSON, returning a Python object.
@@ -79,8 +91,16 @@ impl PyAsyncClient {
     #[new]
     #[pyo3(signature = (timeout = 30.0))]
     fn new(timeout: f64) -> PyResult<Self> {
+        let timeout = std::time::Duration::try_from_secs_f64(timeout)
+            .ok()
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "timeout must be a positive number of seconds",
+                )
+            })?;
         let client = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs_f64(timeout))
+            .timeout(timeout)
             .build()
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
         Ok(Self { client })
@@ -229,7 +249,7 @@ async fn dispatch(
         .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e.to_string()))?;
 
     let status = resp.status().as_u16();
-    let hdrs: HashMap<String, String> = resp
+    let hdrs: Vec<(String, String)> = resp
         .headers()
         .iter()
         .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.to_string(), v.to_string())))
@@ -241,4 +261,38 @@ async fn dispatch(
         .to_vec();
 
     Ok(PyHttpResponse { status, body, hdrs })
+}
+
+/// Headers as a dict, repeated names joined with `", "`.
+fn join_headers(hdrs: &[(String, String)]) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::with_capacity(hdrs.len());
+    for (k, v) in hdrs {
+        match out.get_mut(k) {
+            Some(existing) => {
+                existing.push_str(", ");
+                existing.push_str(v);
+            }
+            None => {
+                out.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod join_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_headers_are_kept() {
+        let h = vec![
+            ("set-cookie".to_string(), "a=1".to_string()),
+            ("content-type".to_string(), "text/plain".to_string()),
+            ("set-cookie".to_string(), "b=2".to_string()),
+        ];
+        let d = join_headers(&h);
+        assert_eq!(d["set-cookie"], "a=1, b=2");
+        assert_eq!(d["content-type"], "text/plain");
+    }
 }

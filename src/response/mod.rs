@@ -7,6 +7,7 @@
 //! - XML serialization
 //! - Content negotiation helpers
 
+pub mod channel;
 pub mod streaming;
 pub mod xml;
 
@@ -37,6 +38,8 @@ pub enum ResponseBody {
     File(String),
     /// Marker for chunked transfer
     Chunked,
+    /// Body fed by a `StreamWriter` (`Response.stream_channel`)
+    Channel(channel::ChannelSlot),
 }
 
 // ============================================================================
@@ -81,9 +84,15 @@ impl Response {
         headers: Option<HashMap<String, String>>,
         content_type: Option<&str>,
     ) -> Self {
-        let mut h = headers.unwrap_or_default();
-        let ct = content_type.unwrap_or("text/plain").to_string();
-        h.insert("Content-Type".to_string(), ct.clone());
+        let ct = clean_header_value(content_type.unwrap_or("text/plain")).into_owned();
+        let mut h = HashMap::with_capacity(headers.as_ref().map_or(0, |m| m.len()) + 1);
+        for (k, v) in headers.unwrap_or_default() {
+            let k = clean_header_name(&k);
+            if !k.is_empty() {
+                insert_header_ci(&mut h, &k, clean_header_value(&v).into_owned());
+            }
+        }
+        insert_header_ci(&mut h, "Content-Type", ct.clone());
 
         Response {
             status: status.unwrap_or(200),
@@ -97,6 +106,39 @@ impl Response {
             },
             extra_headers: Vec::new(),
         }
+    }
+
+    /// Create a streaming response and the writer that feeds it.
+    ///
+    /// Returns `(response, writer)`. Return the response from the handler and
+    /// keep writing with `await writer.send(chunk)` from a task on the event
+    /// loop; call `writer.close()` to end it. For `text/event-stream` the SSE
+    /// headers (`Cache-Control: no-cache`, `X-Accel-Buffering: no`) are set.
+    #[staticmethod]
+    #[pyo3(signature = (content_type="text/event-stream", status=200, buffer=64))]
+    pub fn stream_channel(
+        py: Python<'_>,
+        content_type: &str,
+        status: u16,
+        buffer: usize,
+    ) -> PyResult<(Self, Py<channel::StreamWriter>)> {
+        let content_type = &*clean_header_value(content_type);
+        let (writer, slot) = channel::channel(buffer);
+        let mut headers = HashMap::new();
+        headers.insert("Content-Type".to_string(), content_type.to_string());
+        if content_type.starts_with("text/event-stream") {
+            headers.insert("Cache-Control".to_string(), "no-cache".to_string());
+            headers.insert("X-Accel-Buffering".to_string(), "no".to_string());
+        }
+        let response = Response {
+            status,
+            headers,
+            body: Vec::new(),
+            content_type: content_type.to_string(),
+            body_type: ResponseBody::Channel(slot),
+            extra_headers: Vec::new(),
+        };
+        Ok((response, Py::new(py, writer)?))
     }
 
     /// Create a JSON response.
@@ -165,9 +207,8 @@ impl Response {
     #[staticmethod]
     #[pyo3(signature = (data, content_type=None, status=None))]
     pub fn binary(data: Vec<u8>, content_type: Option<&str>, status: Option<u16>) -> Self {
-        let ct = content_type
-            .unwrap_or("application/octet-stream")
-            .to_string();
+        let ct =
+            clean_header_value(content_type.unwrap_or("application/octet-stream")).into_owned();
         let mut headers = HashMap::new();
         headers.insert("Content-Type".to_string(), ct.clone());
 
@@ -188,11 +229,13 @@ impl Response {
         let data =
             std::fs::read(path).map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
 
-        let ct = content_type.map(|s| s.to_string()).unwrap_or_else(|| {
-            mime_guess::from_path(path)
-                .first_or_octet_stream()
-                .to_string()
-        });
+        let ct = content_type
+            .map(|s| clean_header_value(s).into_owned())
+            .unwrap_or_else(|| {
+                mime_guess::from_path(path)
+                    .first_or_octet_stream()
+                    .to_string()
+            });
 
         let download_name = filename.map(|s| s.to_string()).unwrap_or_else(|| {
             Path::new(path)
@@ -205,7 +248,7 @@ impl Response {
         headers.insert("Content-Type".to_string(), ct.clone());
         headers.insert(
             "Content-Disposition".to_string(),
-            format!("attachment; filename=\"{download_name}\""),
+            content_disposition_attachment(&download_name),
         );
         headers.insert("Content-Length".to_string(), data.len().to_string());
 
@@ -227,11 +270,13 @@ impl Response {
         let metadata = std::fs::metadata(path)
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
 
-        let ct = content_type.map(|s| s.to_string()).unwrap_or_else(|| {
-            mime_guess::from_path(path)
-                .first_or_octet_stream()
-                .to_string()
-        });
+        let ct = content_type
+            .map(|s| clean_header_value(s).into_owned())
+            .unwrap_or_else(|| {
+                mime_guess::from_path(path)
+                    .first_or_octet_stream()
+                    .to_string()
+            });
 
         let mut headers = HashMap::new();
         headers.insert("Content-Type".to_string(), ct.clone());
@@ -260,11 +305,13 @@ impl Response {
             .map_err(|e| pyo3::exceptions::PyIOError::new_err(e.to_string()))?;
 
         let file_size = metadata.len();
-        let ct = content_type.map(|s| s.to_string()).unwrap_or_else(|| {
-            mime_guess::from_path(path)
-                .first_or_octet_stream()
-                .to_string()
-        });
+        let ct = content_type
+            .map(|s| clean_header_value(s).into_owned())
+            .unwrap_or_else(|| {
+                mime_guess::from_path(path)
+                    .first_or_octet_stream()
+                    .to_string()
+            });
 
         // Parse range header (bytes=start-end)
         let (start, end) = parse_range_header(range_header, file_size)
@@ -300,7 +347,7 @@ impl Response {
     pub fn redirect(url: &str, permanent: Option<bool>) -> Self {
         let status = if permanent.unwrap_or(false) { 301 } else { 302 };
         let mut headers = HashMap::new();
-        headers.insert("Location".to_string(), url.to_string());
+        headers.insert("Location".to_string(), clean_header_value(url).into_owned());
 
         Response {
             status,
@@ -375,23 +422,26 @@ impl Response {
     /// Strips CR and LF characters from values to prevent CRLF injection / HTTP response splitting.
     #[inline]
     pub fn set_header(&mut self, key: &str, value: &str) {
-        // Strip control characters (CR, LF, null) to prevent header injection
-        let sanitized: String = value
-            .chars()
-            .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
-            .collect();
-        self.headers.insert(key.to_string(), sanitized);
+        // Strip control characters (CR, LF, null) from the value and anything
+        // that is not a token character from the name (header injection).
+        let key = clean_header_name(key);
+        if key.is_empty() {
+            return;
+        }
+        let sanitized = clean_header_value(value).into_owned();
+        insert_header_ci(&mut self.headers, &key, sanitized);
     }
 
     /// Append a header without replacing an existing one of the same name
     /// (needed for multiple `Set-Cookie` headers). Same CR/LF/NUL stripping as
     /// `set_header`.
     pub fn append_header(&mut self, key: &str, value: &str) {
-        let sanitized: String = value
-            .chars()
-            .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
-            .collect();
-        self.extra_headers.push((key.to_string(), sanitized));
+        let key = clean_header_name(key);
+        if key.is_empty() {
+            return;
+        }
+        let sanitized = clean_header_value(value).into_owned();
+        self.extra_headers.push((key.into_owned(), sanitized));
     }
 
     /// Get the response body as bytes.
@@ -463,6 +513,25 @@ impl Response {
             .map(|(_, v)| v.as_str())
     }
 
+    /// The channel feeding a streaming body, if this response has one.
+    pub fn stream_slot(&self) -> Option<&channel::ChannelSlot> {
+        match &self.body_type {
+            ResponseBody::Channel(slot) => Some(slot),
+            _ => None,
+        }
+    }
+
+    /// `True` when the body is not in `body_bytes()` but streamed by the
+    /// server (a deferred file or a channel). Middleware that rewrites or
+    /// stores bodies (compression, ETag, cache) must leave these alone.
+    #[inline]
+    pub fn has_streamed_body(&self) -> bool {
+        matches!(
+            self.body_type,
+            ResponseBody::File(_) | ResponseBody::Channel(_)
+        )
+    }
+
     /// Get the body bytes (internal use).
     #[inline]
     pub fn body_bytes(&self) -> &[u8] {
@@ -485,7 +554,10 @@ impl Response {
     /// Check if this is a streaming response.
     #[inline]
     pub fn is_streaming(&self) -> bool {
-        matches!(self.body_type, ResponseBody::Streaming)
+        matches!(
+            self.body_type,
+            ResponseBody::Streaming | ResponseBody::Channel(_)
+        )
     }
 
     /// Check if this is a file response.
@@ -592,6 +664,79 @@ impl Response {
 // Helper Functions
 // ============================================================================
 
+/// A header value with CR, LF and NUL removed (response splitting / header
+/// injection). Borrows when there is nothing to strip.
+#[inline]
+pub(crate) fn clean_header_value(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        std::borrow::Cow::Owned(
+            value
+                .chars()
+                .filter(|c| *c != '\r' && *c != '\n' && *c != '\0')
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(value)
+    }
+}
+
+/// A header name reduced to RFC 9110 token characters (anything else —
+/// spaces, colons, CR/LF — is dropped). Borrows when already valid.
+#[inline]
+pub(crate) fn clean_header_name(name: &str) -> std::borrow::Cow<'_, str> {
+    fn tchar(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+    }
+    if name.bytes().all(tchar) {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(
+            name.chars()
+                .filter(|c| c.is_ascii() && tchar(*c as u8))
+                .collect(),
+        )
+    }
+}
+
+/// `Content-Disposition: attachment` for `name`: a quoted ASCII fallback with
+/// `"` and `\` escaped (non-ASCII and control characters become `_`), plus an
+/// RFC 5987 `filename*` carrying the exact UTF-8 name when it is not plain ASCII.
+pub(crate) fn content_disposition_attachment(name: &str) -> String {
+    let mut fallback = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '"' | '\\' => {
+                fallback.push('\\');
+                fallback.push(c);
+            }
+            c if c.is_ascii() && !c.is_ascii_control() => fallback.push(c),
+            _ => fallback.push('_'),
+        }
+    }
+    let mut value = format!("attachment; filename=\"{fallback}\"");
+    if name.chars().any(|c| !c.is_ascii() || c.is_ascii_control()) {
+        let clean: String = name.chars().filter(|c| !c.is_control()).collect();
+        value.push_str("; filename*=UTF-8''");
+        value.push_str(&urlencoding::encode(&clean));
+    }
+    value
+}
+
+/// Insert into a header map replacing any entry whose name differs only in
+/// case, so `set_header("content-type", ..)` cannot leave a second
+/// `Content-Type` behind.
+#[inline]
+pub(crate) fn insert_header_ci(headers: &mut HashMap<String, String>, key: &str, value: String) {
+    if let Some(slot) = headers.get_mut(key) {
+        *slot = value;
+        return;
+    }
+    if headers.keys().any(|k| k.eq_ignore_ascii_case(key)) {
+        headers.retain(|k, _| !k.eq_ignore_ascii_case(key));
+    }
+    headers.insert(key.to_string(), value);
+}
+
 /// Parse HTTP Range header.
 fn parse_range_header(header: &str, file_size: u64) -> Result<(u64, u64), String> {
     // Format: bytes=start-end or bytes=start- or bytes=-suffix
@@ -614,13 +759,16 @@ fn parse_range_header(header: &str, file_size: u64) -> Result<(u64, u64), String
         return Err("Invalid range format".to_string());
     }
 
-    let start = if parts[0].is_empty() {
-        // Suffix range: -500 means last 500 bytes
+    if parts[0].is_empty() {
+        // Suffix range: -500 means the last 500 bytes (the whole file if it is
+        // shorter). `parts[1]` is the length, not an end offset.
         let suffix: u64 = parts[1].parse().map_err(|_| "Invalid suffix range")?;
-        file_size.saturating_sub(suffix)
-    } else {
-        parts[0].parse().map_err(|_| "Invalid start range")?
-    };
+        if suffix == 0 {
+            return Err("Range not satisfiable".to_string());
+        }
+        return Ok((file_size.saturating_sub(suffix), file_size - 1));
+    }
+    let start: u64 = parts[0].parse().map_err(|_| "Invalid start range")?;
 
     let end = if parts[1].is_empty() {
         file_size - 1
@@ -636,46 +784,58 @@ fn parse_range_header(header: &str, file_size: u64) -> Result<(u64, u64), String
 }
 
 /// Get content type for Accept header negotiation.
+///
+/// `q=0` marks a type as not acceptable (RFC 9110 §12.4.2): it is never
+/// chosen, not even through a wildcard. `type/*` matches only that top-level
+/// type (`text/*` does not match `textfoo/bar`).
 pub fn negotiate_content_type(accept: &str, available: &[&str]) -> Option<String> {
-    // Parse Accept header and find best match
-    let mut accepted: Vec<(&str, f32)> = accept
+    let parsed: Vec<(&str, f32)> = accept
         .split(',')
         .filter_map(|part| {
             let mut iter = part.trim().split(';');
             let media_type = iter.next()?.trim();
-            let quality = iter
+            if media_type.is_empty() {
+                return None;
+            }
+            let quality: f32 = iter
                 .find_map(|p| {
                     let p = p.trim();
-                    if p.starts_with("q=") {
-                        p[2..].parse().ok()
-                    } else {
-                        None
-                    }
+                    p.strip_prefix("q=").map(|q| q.parse().unwrap_or(0.0))
                 })
                 .unwrap_or(1.0);
             Some((media_type, quality))
         })
         .collect();
+    let rejected = |avail: &str| {
+        parsed
+            .iter()
+            .any(|(t, q)| *q <= 0.0 && t.eq_ignore_ascii_case(avail))
+    };
+    let mut accepted: Vec<(&str, f32)> = parsed.iter().copied().filter(|(_, q)| *q > 0.0).collect();
 
-    // Sort by quality (highest first)
+    // Sort by quality (highest first); the sort is stable, so ties keep order.
     accepted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Find first match
     for (media_type, _) in accepted {
         if media_type == "*/*" {
-            return available.first().map(|s| s.to_string());
+            return available
+                .iter()
+                .find(|a| !rejected(a))
+                .map(|s| s.to_string());
         }
-        if available.contains(&media_type) {
-            return Some(media_type.to_string());
+        if let Some(avail) = available
+            .iter()
+            .find(|a| a.eq_ignore_ascii_case(media_type))
+        {
+            return Some(avail.to_string());
         }
-        // Check for type/* matches
-        if let Some(slash_pos) = media_type.find('/') {
-            let type_part = &media_type[..slash_pos];
-            if media_type.ends_with("/*") {
-                for avail in available {
-                    if avail.starts_with(type_part) {
-                        return Some(avail.to_string());
-                    }
+        if let Some(type_part) = media_type.strip_suffix("/*") {
+            for avail in available {
+                let same_type = avail
+                    .split_once('/')
+                    .is_some_and(|(t, _)| t.eq_ignore_ascii_case(type_part));
+                if same_type && !rejected(avail) {
+                    return Some(avail.to_string());
                 }
             }
         }
@@ -693,6 +853,9 @@ mod tests {
         assert_eq!(parse_range_header("bytes=0-499", 1000), Ok((0, 499)));
         assert_eq!(parse_range_header("bytes=500-", 1000), Ok((500, 999)));
         assert_eq!(parse_range_header("bytes=-100", 1000), Ok((900, 999)));
+        assert_eq!(parse_range_header("bytes=-600", 1000), Ok((400, 999)));
+        assert_eq!(parse_range_header("bytes=-5000", 1000), Ok((0, 999)));
+        assert!(parse_range_header("bytes=-0", 1000).is_err());
         assert!(parse_range_header("bytes=500-400", 1000).is_err());
         assert!(parse_range_header("invalid", 1000).is_err());
     }
@@ -735,6 +898,83 @@ mod tests {
             negotiate_content_type("text/*", available),
             Some("text/html".to_string())
         );
+    }
+
+    #[test]
+    fn test_negotiate_q_zero_and_type_boundary() {
+        let available = &["application/json", "text/html"];
+        assert_eq!(
+            negotiate_content_type("application/json;q=0", available),
+            None
+        );
+        assert_eq!(
+            negotiate_content_type("application/json;q=0, */*", available),
+            Some("text/html".to_string())
+        );
+        assert_eq!(negotiate_content_type("text/*", &["textfoo/bar"]), None);
+        assert_eq!(
+            negotiate_content_type("text/*;q=0.5", &["textfoo/bar", "text/csv"]),
+            Some("text/csv".to_string())
+        );
+    }
+
+    #[test]
+    fn test_header_sanitizing() {
+        let mut r = Response::redirect("/a\r\nSet-Cookie: x=1", None);
+        assert_eq!(r.header("Location"), Some("/aSet-Cookie: x=1"));
+        r.set_header("X-Bad\r\nName", "v");
+        assert_eq!(r.header("X-BadName"), Some("v"));
+        r.set_header(": \r\n", "v");
+        assert!(r.headers.keys().all(|k| !k.is_empty()));
+        let b = Response::binary(vec![], Some("text/plain\r\nX: y"), None);
+        assert_eq!(b.header("content-type"), Some("text/plainX: y"));
+        let p = Response::py_new(
+            None,
+            None,
+            Some([("X-A\n".to_string(), "1\r\n2".to_string())].into()),
+            Some("a\nb"),
+        );
+        assert_eq!(p.header("X-A"), Some("12"));
+        assert_eq!(p.header("Content-Type"), Some("ab"));
+    }
+
+    #[test]
+    fn test_set_header_is_case_insensitive() {
+        let mut r = Response::text("x", None);
+        r.set_header("content-type", "application/json");
+        let n = r
+            .headers
+            .keys()
+            .filter(|k| k.eq_ignore_ascii_case("content-type"))
+            .count();
+        assert_eq!(n, 1);
+        assert_eq!(r.header("Content-Type"), Some("application/json"));
+    }
+
+    #[test]
+    fn test_content_disposition_escaping() {
+        assert_eq!(
+            content_disposition_attachment("a\"b\\c.txt"),
+            "attachment; filename=\"a\\\"b\\\\c.txt\""
+        );
+        let v = content_disposition_attachment("r\u{e9}sum\u{e9}\r\n.pdf");
+        assert!(
+            v.starts_with(
+                "attachment; filename=\"r_sum___.pdf\"; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf"
+            ),
+            "{v}"
+        );
+        assert!(!v.contains('\r') && !v.contains('\n'));
+    }
+
+    #[test]
+    fn test_channel_is_streaming() {
+        pyo3::prepare_freethreaded_python();
+        Python::with_gil(|py| {
+            let (r, _w) = Response::stream_channel(py, "text/plain\r\nX: y", 200, 4).unwrap();
+            assert!(r.is_streaming());
+            assert_eq!(r.header("Content-Type"), Some("text/plainX: y"));
+        });
     }
 
     #[test]

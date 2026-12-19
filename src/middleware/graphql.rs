@@ -331,6 +331,17 @@ pub struct GraphQLMiddleware {
     resolvers: Arc<RwLock<HashMap<String, ResolverFn>>>,
 }
 
+/// `value` as a JavaScript string literal safe inside an HTML `<script>`:
+/// JSON-quoted (escapes quotes, backslashes, control characters) with `<`
+/// written as `\u003c` so `</script>` cannot close the element.
+fn js_string_literal(value: &str) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace('<', "\\u003c")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
 impl GraphQLMiddleware {
     pub fn new(config: GraphQLConfig) -> Self {
         Self {
@@ -394,9 +405,9 @@ impl GraphQLMiddleware {
                 )),
             );
         }
-        if plan.introspection {
-            return (200, self.handle_introspection(&request.query));
-        }
+        // (Introspection fields are answered in the field loop below, next
+        // to any ordinary sibling fields; returning only `__schema` dropped
+        // them.)
 
         let type_name = {
             let schema = self.schema.read();
@@ -419,7 +430,6 @@ impl GraphQLMiddleware {
 
         let base =
             ResolverContext::new(http_request).with_variables(variables.into_iter().collect());
-        let resolvers = self.resolvers.read();
         let mut data = serde_json::Map::new();
         let mut errors = Vec::new();
         for field in plan.fields {
@@ -427,8 +437,21 @@ impl GraphQLMiddleware {
                 data.insert(field.alias, JsonValue::String(type_name.clone()));
                 continue;
             }
+            if field.name == "__schema" {
+                data.insert(field.alias, self.schema_introspection());
+                continue;
+            }
+            if field.name == "__type" {
+                let name = field.arguments.get("name").and_then(|n| n.as_str());
+                data.insert(field.alias, self.type_introspection(name));
+                continue;
+            }
             let key = format!("{type_name}.{}", field.name);
-            let value = match resolvers.get(&key) {
+            // Take the resolver out and release the lock before running it:
+            // a resolver that registers another (or is slow) must not hold up
+            // `register_resolver` — parking_lot locks are not reentrant.
+            let resolver = self.resolvers.read().get(&key).cloned();
+            let value = match resolver {
                 Some(resolver) => {
                     let ctx = base
                         .clone()
@@ -463,35 +486,38 @@ impl GraphQLMiddleware {
         )
     }
 
-    /// Handle introspection queries.
-    fn handle_introspection(&self, _query: &str) -> GraphQLResponse {
+    /// One schema type as introspection JSON.
+    fn type_json(t: &TypeDef) -> JsonValue {
+        json!({
+            "name": t.name,
+            "kind": format!("{:?}", t.kind).to_uppercase(),
+            "description": t.description,
+            "fields": t.fields.iter().map(|f| json!({
+                "name": f.name,
+                "type": {"name": f.field_type},
+                "description": f.description
+            })).collect::<Vec<_>>()
+        })
+    }
+
+    /// The `__schema` introspection value.
+    fn schema_introspection(&self) -> JsonValue {
         let schema = self.schema.read();
+        let types: Vec<JsonValue> = schema.types.values().map(Self::type_json).collect();
+        json!({
+            "queryType": {"name": schema.query_type},
+            "mutationType": schema.mutation_type.as_ref().map(|n| json!({"name": n})),
+            "subscriptionType": schema.subscription_type.as_ref().map(|n| json!({"name": n})),
+            "types": types
+        })
+    }
 
-        let types: Vec<JsonValue> = schema
-            .types
-            .values()
-            .map(|t| {
-                json!({
-                    "name": t.name,
-                    "kind": format!("{:?}", t.kind).to_uppercase(),
-                    "description": t.description,
-                    "fields": t.fields.iter().map(|f| json!({
-                        "name": f.name,
-                        "type": {"name": f.field_type},
-                        "description": f.description
-                    })).collect::<Vec<_>>()
-                })
-            })
-            .collect();
-
-        GraphQLResponse::data(json!({
-            "__schema": {
-                "queryType": {"name": schema.query_type},
-                "mutationType": schema.mutation_type.as_ref().map(|n| json!({"name": n})),
-                "subscriptionType": schema.subscription_type.as_ref().map(|n| json!({"name": n})),
-                "types": types
-            }
-        }))
+    /// The `__type(name: ...)` introspection value (`null` when unknown).
+    fn type_introspection(&self, name: Option<&str>) -> JsonValue {
+        let schema = self.schema.read();
+        name.and_then(|n| schema.types.get(n))
+            .map(Self::type_json)
+            .unwrap_or(JsonValue::Null)
     }
 
     /// Generate GraphQL Playground HTML.
@@ -534,7 +560,7 @@ impl GraphQLMiddleware {
     <script>
         window.addEventListener('load', function (event) {{
             GraphQLPlayground.init(document.getElementById('root'), {{
-                endpoint: '{}',
+                endpoint: {},
                 settings: {{
                     'request.credentials': 'same-origin',
                 }}
@@ -543,7 +569,7 @@ impl GraphQLMiddleware {
     </script>
 </body>
 </html>"#,
-            self.config.path
+            js_string_literal(&self.config.path)
         )
     }
 }
@@ -555,7 +581,9 @@ impl AsyncMiddleware for GraphQLMiddleware {
     ) -> Pin<Box<dyn Future<Output = MiddlewareResult> + Send + 'a>> {
         Box::pin(async move {
             // Check if this is a GraphQL request
-            if !request.path.starts_with(&self.config.path) {
+            // Exact match: a prefix test also took over sibling routes such as
+            // `/graphql-admin` or `/graphql/status`.
+            if request.path != self.config.path {
                 return Ok(MiddlewareAction::Continue);
             }
 
@@ -618,6 +646,39 @@ impl AsyncMiddleware for GraphQLMiddleware {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playground_path_is_escaped() {
+        let mw = GraphQLMiddleware::new(
+            GraphQLConfig::new().with_path("/g'</script><script>alert(1)//"),
+        );
+        let html = mw.playground_html();
+        assert!(!html.contains("</script><script>alert"));
+        assert!(html.contains("endpoint: \"/g'\\u003c/script>"));
+    }
+
+    #[test]
+    fn introspection_keeps_sibling_fields_and_resolver_may_reenter() {
+        let mw = Arc::new(GraphQLMiddleware::new(
+            GraphQLConfig::new().with_introspection(true),
+        ));
+        let inner = Arc::clone(&mw);
+        mw.register_resolver("Query", "hello", move |_ctx: &ResolverContext| {
+            // Registering from a resolver used to deadlock on the read lock.
+            inner.register_resolver("Query", "late", |_c: &ResolverContext| Ok(json!(1)));
+            Ok(json!("world"))
+        });
+        let req = GraphQLRequest {
+            query: "{ hello __schema { queryType { name } } }".into(),
+            operation_name: None,
+            variables: None,
+        };
+        let (status, resp) = mw.execute(&req, Arc::new(Request::default()));
+        assert_eq!(status, 200);
+        let data = resp.data.unwrap();
+        assert_eq!(data["hello"], "world");
+        assert_eq!(data["__schema"]["queryType"]["name"], "Query");
+    }
 
     #[test]
     fn test_graphql_request_parsing() {

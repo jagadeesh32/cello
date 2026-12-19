@@ -269,6 +269,19 @@ macro_rules! with_cached_stmt_tx {
     }};
 }
 
+/// Pool timing options (from `DatabaseConfig`). `None` = no limit.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PoolOptions {
+    /// Bound on waiting for a free connection, opening one and recycling one
+    /// (`connection_timeout_secs`). Without it an exhausted pool, or an
+    /// unreachable server, made every query wait forever.
+    pub connect_timeout: Option<std::time::Duration>,
+    /// A connection older than this is closed instead of reused.
+    pub max_lifetime: Option<std::time::Duration>,
+    /// A connection idle longer than this is closed instead of reused.
+    pub idle_timeout: Option<std::time::Duration>,
+}
+
 /// Native Postgres connection pool.
 #[pyclass(name = "Database")]
 #[derive(Clone)]
@@ -281,6 +294,7 @@ pub struct PyDatabase {
     pg_config: tokio_postgres::Config,
     connector: tls::RustlsConnect,
     pool_size: usize,
+    options: PoolOptions,
 }
 
 impl PyDatabase {
@@ -296,12 +310,31 @@ impl PyDatabase {
     /// `super::tls`). Certificate files are loaded here, so a bad path or PEM
     /// raises `ValueError` from `enable_database()` instead of failing later.
     pub fn connect(dsn: &str, pool_size: usize, tls_opts: TlsOptions) -> PyResult<Self> {
+        Self::connect_with(dsn, pool_size, tls_opts, None, PoolOptions::default())
+    }
+
+    /// [`connect`](Self::connect) with an `application_name` (overrides one
+    /// in the URL) and pool timing options.
+    pub fn connect_with(
+        dsn: &str,
+        pool_size: usize,
+        tls_opts: TlsOptions,
+        application_name: Option<&str>,
+        options: PoolOptions,
+    ) -> PyResult<Self> {
         let tls::PgTls {
-            config: pg_config,
+            config: mut pg_config,
             connector,
             mode,
         } = tls::configure(dsn, tls_opts).map_err(pyo3::exceptions::PyValueError::new_err)?;
-        let pool = Self::build_pool(&pg_config, &connector, pool_size)?;
+        if let Some(name) = application_name {
+            pg_config.application_name(name);
+        }
+        if let Some(t) = options.connect_timeout {
+            // TCP connect + startup bound, on top of the pool's create timeout.
+            pg_config.connect_timeout(t);
+        }
+        let pool = Self::build_pool(&pg_config, &connector, pool_size, options)?;
         Ok(Self {
             pool,
             dsn: dsn.to_string(),
@@ -309,6 +342,7 @@ impl PyDatabase {
             pg_config,
             connector,
             pool_size,
+            options,
         })
     }
 
@@ -316,13 +350,44 @@ impl PyDatabase {
         pg_config: &tokio_postgres::Config,
         connector: &tls::RustlsConnect,
         pool_size: usize,
+        options: PoolOptions,
     ) -> PyResult<Pool> {
         let mgr_config = ManagerConfig {
             recycling_method: RecyclingMethod::Fast,
         };
         let mgr = Manager::from_config(pg_config.clone(), connector.clone(), mgr_config);
-        Pool::builder(mgr)
-            .max_size(pool_size.max(1))
+        let mut builder = Pool::builder(mgr).max_size(pool_size.max(1));
+        if let Some(t) = options.connect_timeout {
+            builder = builder
+                .runtime(deadpool::Runtime::Tokio1)
+                .wait_timeout(Some(t))
+                .create_timeout(Some(t))
+                .recycle_timeout(Some(t));
+        }
+        if options.max_lifetime.is_some() || options.idle_timeout.is_some() {
+            // Checked when a connection is about to be reused: an expired one
+            // is dropped and the pool takes (or opens) another.
+            let PoolOptions {
+                max_lifetime,
+                idle_timeout,
+                ..
+            } = options;
+            builder =
+                builder.pre_recycle(deadpool_postgres::Hook::sync_fn(move |_client, metrics| {
+                    if max_lifetime.is_some_and(|max| metrics.age() > max) {
+                        return Err(deadpool_postgres::HookError::StaticMessage(
+                            "connection exceeded max_lifetime",
+                        ));
+                    }
+                    if idle_timeout.is_some_and(|idle| metrics.last_used() > idle) {
+                        return Err(deadpool_postgres::HookError::StaticMessage(
+                            "connection exceeded idle_timeout",
+                        ));
+                    }
+                    Ok(())
+                }));
+        }
+        builder
             .build()
             .map_err(|e| rt_err(format!("failed to build pool: {e}")))
     }
@@ -332,7 +397,12 @@ impl PyDatabase {
     /// must never be used from the child. The old pool is leaked, not dropped,
     /// so nothing in the child touches the parent's sockets or runtime.
     pub fn reset_after_fork(&mut self) -> PyResult<()> {
-        let fresh = Self::build_pool(&self.pg_config, &self.connector, self.pool_size)?;
+        let fresh = Self::build_pool(
+            &self.pg_config,
+            &self.connector,
+            self.pool_size,
+            self.options,
+        )?;
         std::mem::forget(std::mem::replace(&mut self.pool, fresh));
         Ok(())
     }
@@ -575,7 +645,39 @@ impl PyDatabase {
 #[derive(Clone)]
 pub struct PyTransaction {
     pool: Pool,
-    conn: Arc<Mutex<Option<Object>>>,
+    conn: Arc<Mutex<Option<TxConn>>>,
+}
+
+/// The pooled connection a transaction holds between `BEGIN` and
+/// `COMMIT`/`ROLLBACK`. Dropped without being released (the `async with`
+/// never reached `__aexit__`: a cancelled task, a dropped transaction object,
+/// a failed `COMMIT`/`ROLLBACK`) it is detached from the pool and closed:
+/// returning it would hand the next request a connection still inside an
+/// open transaction.
+struct TxConn(Option<Object>);
+
+impl TxConn {
+    /// Give the connection back to the pool (its transaction has ended).
+    fn release(mut self) {
+        drop(self.0.take());
+    }
+}
+
+impl std::ops::Deref for TxConn {
+    type Target = Object;
+    fn deref(&self) -> &Object {
+        self.0
+            .as_ref()
+            .expect("TxConn holds its connection until released")
+    }
+}
+
+impl Drop for TxConn {
+    fn drop(&mut self) {
+        if let Some(obj) = self.0.take() {
+            drop(Object::take(obj));
+        }
+    }
 }
 
 #[pymethods]
@@ -587,9 +689,16 @@ impl PyTransaction {
         spawn(
             py,
             async move {
-                let client = pool.get().await.map_err(PgError::pool)?;
+                let mut guard = slot.lock().await;
+                if guard.is_some() {
+                    return Err(PgError::new(
+                        ErrClass::Database,
+                        "this transaction is already active",
+                    ));
+                }
+                let client = TxConn(Some(pool.get().await.map_err(PgError::pool)?));
                 client.batch_execute("BEGIN").await.map_err(pg_err)?;
-                *slot.lock().await = Some(client);
+                *guard = Some(client);
                 Ok(this)
             },
             |py, this| Ok(this.into_py(py)),
@@ -611,8 +720,21 @@ impl PyTransaction {
             async move {
                 if let Some(client) = slot.lock().await.take() {
                     let stmt = if errored { "ROLLBACK" } else { "COMMIT" };
-                    client.batch_execute(stmt).await.map_err(pg_err)?;
-                    // client drops here → returned to the pool.
+                    match client.batch_execute(stmt).await {
+                        // Transaction over: the connection is clean again.
+                        Ok(()) => client.release(),
+                        Err(e) => {
+                            // `client` drops unreleased → discarded, not pooled.
+                            drop(client);
+                            if errored {
+                                // Keep the body's exception; a failed ROLLBACK
+                                // must not replace it.
+                                eprintln!("[cello] ROLLBACK failed: {e}");
+                                return Ok(());
+                            }
+                            return Err(pg_err(e));
+                        }
+                    }
                 }
                 Ok(())
             },
@@ -677,6 +799,29 @@ impl PyTransaction {
                 with_cached_stmt_tx!(pool, client, &sql, |stmt| query_first(client, &stmt, &refs))
             },
             row_opt_to_py,
+        )
+    }
+
+    /// First column of the first row inside the transaction (or `None`).
+    #[pyo3(signature = (sql, *params))]
+    fn fetchval<'py>(
+        &self,
+        py: Python<'py>,
+        sql: String,
+        params: &PyTuple,
+    ) -> PyResult<&'py PyAny> {
+        let sql_params = py_params_to_sqlparams(&params.iter().collect::<Vec<_>>())?;
+        let slot = self.conn.clone();
+        let pool = self.pool.clone();
+        spawn(
+            py,
+            async move {
+                let guard = slot.lock().await;
+                let client = guard.as_ref().ok_or_else(not_active)?;
+                let refs = as_sql_refs(&sql_params);
+                with_cached_stmt_tx!(pool, client, &sql, |stmt| query_first(client, &stmt, &refs))
+            },
+            val_opt_to_py,
         )
     }
 

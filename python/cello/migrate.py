@@ -72,8 +72,10 @@ _TX_CONTROL = re.compile(
     re.IGNORECASE,
 )
 
+_DOLLAR_TAG = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
+
 _EXPERIMENTAL_MSG = (
-    "cello migrate is EXPERIMENTAL in 1.4.1: it generates and runs DDL against your "
+    "cello migrate is EXPERIMENTAL in 1.5.0: it generates and runs DDL against your "
     "database and can lose data if a migration is applied without review.\n"
     "Re-run with --experimental to acknowledge, e.g.\n"
     "    python -m cello migrate --experimental status --app main:app"
@@ -142,7 +144,9 @@ def load_files(directory: Path) -> list[MigrationFile]:
 
 
 def managed_tables(files: Sequence[MigrationFile]) -> list[str]:
-    """The tables the latest migration file declares as managed."""
+    """The tables declared as managed by the latest migration file that has a
+    ``cello:tables`` header. A hand-written migration without one does not
+    reset the list (it used to, making every table look unmanaged)."""
     for f in reversed(files):
         for line in f.text.splitlines():
             if line.startswith(_TABLES_PREFIX):
@@ -153,7 +157,6 @@ def managed_tables(files: Sequence[MigrationFile]) -> list[str]:
                 if not isinstance(tables, list) or not all(isinstance(t, str) for t in tables):
                     raise MigrationError(f"{f.path}: cello:tables must be a JSON list of names")
                 return tables
-        return []
     return []
 
 
@@ -173,19 +176,81 @@ def parse_body(f: MigrationFile) -> tuple[str, list[str]]:
             "exactly one 'COMMIT;' line"
         )
     body = lines[begins[0] + 1 : commits[0]]
-    for l in body:
-        if _TX_CONTROL.match(l):
+    # Checked per statement, not per line: ``SELECT 1; COMMIT;`` or
+    # ``/* x */ COMMIT;`` hide the COMMIT from a start-of-line match.
+    for stmt in _statements("\n".join(body)):
+        if _TX_CONTROL.match(stmt):
             raise MigrationError(
-                f"{f.path}: transaction control inside the body ({l.strip()!r}); "
+                f"{f.path}: transaction control inside the body ({stmt[:60]!r}); "
                 "apply runs each file in its own transaction"
             )
+    # The statement(s) a ``-- cello:destructive`` marker guards run until the
+    # next blank line or marker; any uncommented line in that block is live.
+    # (Looking only at the next non-blank line let a comment inserted between
+    # the marker and an uncommented DROP disable the gate.)
     destructive = []
     for i, l in enumerate(body):
         if l.startswith(_DESTRUCTIVE):
-            nxt = next((x for x in body[i + 1 :] if x.strip()), "")
-            if not nxt.lstrip().startswith("--"):
-                destructive.append(nxt.strip())
+            for x in body[i + 1 :]:
+                if not x.strip() or x.startswith(_DESTRUCTIVE):
+                    break
+                if not x.lstrip().startswith("--"):
+                    destructive.append(x.strip())
     return "\n".join(body), destructive
+
+
+def _statements(sql: str) -> list[str]:
+    """``sql`` split on top-level ``;`` with comments removed; each item is
+    stripped. Quotes (``'...'``, ``"..."``, ``$tag$...$tag$``), ``--`` line
+    comments and nested ``/* */`` block comments are honoured."""
+    out, cur = [], []
+    i, n = 0, len(sql)
+    while i < n:
+        c = sql[i]
+        if c == "-" and sql.startswith("--", i):
+            j = sql.find("\n", i)
+            i = n if j < 0 else j
+            cur.append(" ")
+        elif c == "/" and sql.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if sql.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif sql.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    i += 1
+            cur.append(" ")
+        elif c in "'\"":
+            j = i + 1
+            while j < n:
+                if sql[j] == c:
+                    if j + 1 < n and sql[j + 1] == c:
+                        j += 2
+                        continue
+                    break
+                j += 1
+            cur.append(sql[i : j + 1])
+            i = j + 1
+        elif c == "$":
+            m = _DOLLAR_TAG.match(sql, i)
+            if m:
+                end = sql.find(m.group(0), m.end())
+                j = n if end < 0 else end + len(m.group(0))
+                cur.append(sql[i:j])
+                i = j
+            else:
+                cur.append(c)
+                i += 1
+        elif c == ";":
+            out.append("".join(cur).strip())
+            cur = []
+            i += 1
+        else:
+            cur.append(c)
+            i += 1
+    out.append("".join(cur).strip())
+    return [s for s in out if s]
 
 
 def render(
@@ -551,15 +616,47 @@ class Migrator:
 # ── CLI ──────────────────────────────────────────────────────────────────────
 
 
+_TLS_KEYS = ("sslmode", "sslrootcert", "sslcert", "sslkey")
+
+
+def dsn_with_tls(url: str, config) -> str:
+    """``url`` with the ``sslmode`` / ``sslrootcert`` / ``sslcert`` / ``sslkey``
+    options of a ``DatabaseConfig`` applied (they override the same keys in the
+    URL, as they do for the request pool). Works for ``postgresql://`` URLs and
+    libpq ``key=value`` strings."""
+    opts = {k: getattr(config, k, None) for k in _TLS_KEYS}
+    opts = {k: str(v) for k, v in opts.items() if v is not None}
+    if not opts:
+        return url
+    if "://" in url:
+        from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
+        parts = urlsplit(url)
+        query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+                 if k not in opts]
+        query += list(opts.items())
+        return urlunsplit(parts._replace(query=urlencode(query)))
+
+    def quote(v: str) -> str:
+        return "'" + v.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+    return " ".join([url.strip()] + [f"{k}={quote(v)}" for k, v in opts.items()])
+
+
 def _resolve_dsn(args) -> str:
     dsn = getattr(args, "dsn", None) or os.environ.get("CELLO_DATABASE_URL") or os.environ.get(
         "DATABASE_URL"
     )
     if not dsn and getattr(args, "app", None):
         try:
-            dsn = _resolve_app(args.app).database.dsn
+            app = _resolve_app(args.app)
         except Exception:
-            dsn = None
+            app = None
+        config = getattr(app, "_database_config", None)
+        if config is not None and getattr(config, "url", None):
+            dsn = dsn_with_tls(config.url, config)
+        elif app is not None:
+            dsn = getattr(getattr(app, "database", None), "dsn", None)
     if not dsn:
         raise MigrationError(
             "no database: pass --dsn, set CELLO_DATABASE_URL / DATABASE_URL, or call "

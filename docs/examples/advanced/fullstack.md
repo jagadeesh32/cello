@@ -45,7 +45,7 @@ engine = TemplateEngine("templates")
 app.enable_cors()
 app.enable_logging()
 app.enable_compression()
-app.enable_static_files(StaticFilesConfig("/static", "./public"))
+app.enable_static_files(StaticFilesConfig("./public", prefix="/static"))
 
 # ===== In-Memory Data =====
 messages = []

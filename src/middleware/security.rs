@@ -183,17 +183,23 @@ impl ContentSecurityPolicy {
                 if values.is_empty() {
                     name.clone()
                 } else {
+                    // Without a nonce (an early response: the `before` hook
+                    // that generates it never ran) a `'nonce-{nonce}'` source
+                    // is dropped rather than sent literally.
                     let vals: Vec<String> = values
                         .iter()
-                        .map(|v| {
-                            if let Some(n) = nonce {
-                                v.replace("{nonce}", n)
-                            } else {
-                                v.clone()
-                            }
+                        .filter_map(|v| match nonce {
+                            Some(n) => Some(v.replace("{nonce}", n)),
+                            None if v.contains("{nonce}") => None,
+                            None => Some(v.clone()),
                         })
                         .collect();
-                    format!("{} {}", name, vals.join(" "))
+                    if vals.is_empty() {
+                        // Every source was a nonce: allow nothing.
+                        format!("{name} 'none'")
+                    } else {
+                        format!("{} {}", name, vals.join(" "))
+                    }
                 }
             })
             .collect();
@@ -203,6 +209,13 @@ impl ContentSecurityPolicy {
         }
 
         parts.join("; ")
+    }
+
+    /// Whether any directive uses a per-request nonce.
+    pub fn uses_nonce(&self) -> bool {
+        self.directives
+            .values()
+            .any(|vals| vals.iter().any(|v| v.contains("{nonce}")))
     }
 
     /// Get header name based on report-only mode.
@@ -556,7 +569,13 @@ impl SecurityHeadersMiddleware {
     /// Create with strict settings.
     pub fn strict() -> Self {
         Self {
-            csp: Some(ContentSecurityPolicy::strict()),
+            // The nonce this preset generates must appear in the policy, or
+            // templates that use it get their scripts blocked.
+            csp: Some(
+                ContentSecurityPolicy::strict()
+                    .script_src_nonce(vec!["'self'"])
+                    .style_src_nonce(vec!["'self'"]),
+            ),
             csp_nonce: true,
             hsts: Some(HstsConfig::two_years().preload()),
             x_frame_options: Some(XFrameOptions::Deny),
@@ -659,7 +678,7 @@ impl Default for SecurityHeadersMiddleware {
 impl Middleware for SecurityHeadersMiddleware {
     fn before(&self, request: &mut Request) -> MiddlewareResult {
         // Generate and store nonce if enabled
-        if self.csp_nonce && self.csp.is_some() {
+        if self.csp_nonce && self.csp.as_ref().is_some_and(|c| c.uses_nonce()) {
             let nonce = ContentSecurityPolicy::generate_nonce();
             request
                 .context
@@ -676,9 +695,13 @@ impl Middleware for SecurityHeadersMiddleware {
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
 
-        // Content-Security-Policy
+        // Content-Security-Policy. A policy the response already carries (a
+        // handler's own, or the sandbox policy on static SVGs) is more specific
+        // than the app-wide one and is kept.
         if let Some(ref csp) = self.csp {
-            response.set_header(csp.header_name(), &csp.build(nonce.as_deref()));
+            if response.header(csp.header_name()).is_none() {
+                response.set_header(csp.header_name(), &csp.build(nonce.as_deref()));
+            }
         }
 
         // HSTS
@@ -752,6 +775,28 @@ mod tests {
         let header = csp.build(None);
         assert!(header.contains("default-src 'self'"));
         assert!(header.contains("script-src 'self' 'unsafe-inline'"));
+    }
+
+    #[test]
+    fn strict_uses_its_nonce_and_early_responses_drop_placeholder() {
+        let mw = SecurityHeadersMiddleware::strict();
+        let mut req = Request::new("GET", "/");
+        mw.before(&mut req).unwrap();
+        let nonce = req.context["csp_nonce"].as_str().unwrap().to_string();
+        let mut resp = Response::new(200);
+        mw.after(&req, &mut resp).unwrap();
+        let csp = resp.header("Content-Security-Policy").unwrap();
+        assert!(csp.contains(&format!("'nonce-{nonce}'")), "{csp}");
+
+        // Early response: `before` never ran.
+        let mut resp = Response::new(401);
+        mw.after(&Request::new("GET", "/"), &mut resp).unwrap();
+        let csp = resp.header("Content-Security-Policy").unwrap();
+        assert!(!csp.contains("{nonce}"), "{csp}");
+        assert!(csp.contains("script-src 'self'"), "{csp}");
+
+        let only_nonce = ContentSecurityPolicy::new().script_src_nonce(vec![]);
+        assert_eq!(only_nonce.build(None), "script-src 'none'");
     }
 
     #[test]

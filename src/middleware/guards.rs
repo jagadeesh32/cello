@@ -143,13 +143,19 @@ impl RoleGuard {
 
 impl Guard for RoleGuard {
     fn check(&self, request: &Request) -> GuardResult {
-        let user_roles = self.get_user_roles(request);
-
-        if user_roles.is_empty() {
+        // No user at all: not authenticated (401). A user without the roles
+        // is authenticated but not allowed (403).
+        if !request.context.contains_key(&self.user_key) {
             return Err(GuardError::Unauthorized(
                 "User must be authenticated".to_string(),
             ));
         }
+        // An empty requirement would pass everyone with `all()`: a guard
+        // configured with no roles is a mistake, so it fails closed.
+        if self.allowed_roles.is_empty() {
+            return Err(GuardError::Forbidden("No roles configured".to_string()));
+        }
+        let user_roles = self.get_user_roles(request);
 
         let has_access = if self.require_all {
             // User must have all required roles
@@ -235,13 +241,17 @@ impl PermissionGuard {
 
 impl Guard for PermissionGuard {
     fn check(&self, request: &Request) -> GuardResult {
-        let user_perms = self.get_user_permissions(request);
-
-        if user_perms.is_empty() {
+        if !request.context.contains_key(&self.user_key) {
             return Err(GuardError::Unauthorized(
                 "User must be authenticated".to_string(),
             ));
         }
+        if self.required_permissions.is_empty() {
+            return Err(GuardError::Forbidden(
+                "No permissions configured".to_string(),
+            ));
+        }
+        let user_perms = self.get_user_permissions(request);
 
         let has_access = if self.require_all {
             self.required_permissions
@@ -432,6 +442,9 @@ impl Guard for NotGuard {
     fn check(&self, request: &Request) -> GuardResult {
         match self.guard.check(request) {
             Ok(()) => Err(GuardError::Forbidden("Guard check inverted".to_string())),
+            // A failing guard (a bug, a backend error) is not a "no": it must
+            // not turn into a pass.
+            Err(e @ GuardError::Custom(_, 500..)) => Err(e),
             Err(_) => Ok(()),
         }
     }
@@ -483,27 +496,32 @@ impl Guard for PythonGuard {
                 }
             })?;
 
-            // Check if result is None (pass) or raises error (fail) or returns False (fail)
+            // None passes; a string is a denial message; an awaitable is an
+            // `async def` guard that never ran (a coroutine object is truthy,
+            // so it must not count as a pass); anything else by truthiness.
             if result.is_none(py) {
                 return Ok(());
             }
-
-            if let Ok(passed) = result.extract::<bool>(py) {
-                if passed {
-                    return Ok(());
-                } else {
-                    return Err(GuardError::Forbidden(
-                        "Python guard returned False".to_string(),
-                    ));
-                }
-            }
-
-            // If it returns a string, it's a failure message
-            if let Ok(msg) = result.extract::<String>(py) {
+            let result = result.as_ref(py);
+            if let Ok(msg) = result.extract::<String>() {
                 return Err(GuardError::Forbidden(msg));
             }
-
-            Ok(())
+            if result.hasattr("__await__").unwrap_or(false) {
+                if let Ok(close) = result.getattr("close") {
+                    let _ = close.call0();
+                }
+                eprintln!(
+                    "[cello] app guard returned an awaitable: `async def` app guards are not supported"
+                );
+                return Err(GuardError::Custom("Internal Server Error".to_string(), 500));
+            }
+            match result.is_true() {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(GuardError::Forbidden(
+                    "Python guard returned False".to_string(),
+                )),
+                Err(_) => Err(GuardError::Custom("Internal Server Error".to_string(), 500)),
+            }
         })
     }
 
@@ -559,13 +577,17 @@ impl Default for GuardsMiddleware {
 
 impl Middleware for GuardsMiddleware {
     fn before(&self, request: &mut Request) -> MiddlewareResult {
-        // FAST PATH: Skip if no guards registered
-        {
+        // Snapshot the guards and release the lock: a Python guard takes the
+        // GIL, and holding the lock across it would block `add_guard` (and
+        // can deadlock against a thread that holds the GIL and wants it).
+        let guards: Vec<Arc<dyn Guard>> = {
             let guards = self.guards.read();
             if guards.is_empty() {
+                // FAST PATH: no guards registered
                 return Ok(MiddlewareAction::Continue);
             }
-        }
+            guards.clone()
+        };
 
         // Check if path should be skipped
         for skip_path in &self.skip_paths {
@@ -575,8 +597,7 @@ impl Middleware for GuardsMiddleware {
         }
 
         // Execute guards in priority order
-        let guards = self.guards.read();
-        for guard in &*guards {
+        for guard in &guards {
             if !guard.should_run(&request.path) {
                 continue;
             }
@@ -713,6 +734,47 @@ mod tests {
         );
 
         assert!(guard.check(&request).is_ok());
+    }
+
+    #[test]
+    fn empty_requirements_fail_closed_and_status_codes() {
+        let mut request = Request::default();
+        // Anonymous: 401.
+        let g = RoleGuard::new(vec!["admin"]);
+        assert!(matches!(
+            g.check(&request),
+            Err(GuardError::Unauthorized(_))
+        ));
+        // Authenticated without roles: 403.
+        request
+            .context
+            .insert("user".to_string(), serde_json::json!({"id": 1}));
+        assert!(matches!(g.check(&request), Err(GuardError::Forbidden(_))));
+        let p = PermissionGuard::new(vec!["x"]);
+        assert!(matches!(p.check(&request), Err(GuardError::Forbidden(_))));
+        // Empty requirement lists never pass.
+        request.context.insert(
+            "user".to_string(),
+            serde_json::json!({"roles": ["admin"], "permissions": ["x"]}),
+        );
+        assert!(RoleGuard::new(vec![])
+            .require_all()
+            .check(&request)
+            .is_err());
+        assert!(PermissionGuard::new(vec![]).check(&request).is_err());
+    }
+
+    #[test]
+    fn not_guard_propagates_server_errors() {
+        let broken = CustomGuard::new("broken", |_: &Request| {
+            Err(GuardError::Custom("boom".into(), 500))
+        });
+        let g = NotGuard::new(Arc::new(broken));
+        assert!(g.check(&Request::default()).is_err());
+        let denied = CustomGuard::new("no", |_: &Request| Err(GuardError::Forbidden("n".into())));
+        assert!(NotGuard::new(Arc::new(denied))
+            .check(&Request::default())
+            .is_ok());
     }
 
     #[test]

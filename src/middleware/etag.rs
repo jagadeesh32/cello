@@ -233,7 +233,7 @@ impl EtagMiddleware {
 
         // A file streamed from disk has no bytes here to hash (the static file
         // middleware sets its own ETag).
-        if response.deferred_file().is_some() {
+        if response.has_streamed_body() {
             return false;
         }
 
@@ -334,22 +334,17 @@ impl Middleware for EtagMiddleware {
                 .any(|client_etag| client_etag == "*" || Self::etags_match(client_etag, &etag));
 
             if matches {
-                // Return 304 Not Modified
-                let mut not_modified = Response::new(304);
-                not_modified.set_header("ETag", &etag);
-
-                // Preserve cache headers
-                if let Some(cc) = response.headers.get("Cache-Control") {
-                    not_modified.set_header("Cache-Control", cc);
+                // Turn this response into a 304 in place. Returning a fresh
+                // `Stop(304)` would drop the headers set by the `after` hooks
+                // that already ran (security headers) and skip the rest of the
+                // chain (CORS, session save, cookies, metrics).
+                response.status = 304;
+                response.set_body(Vec::new());
+                for h in ["Content-Length", "Content-Encoding", "Content-Type"] {
+                    response.remove_header(h);
                 }
-                if let Some(exp) = response.headers.get("Expires") {
-                    not_modified.set_header("Expires", exp);
-                }
-                if let Some(vary) = response.headers.get("Vary") {
-                    not_modified.set_header("Vary", vary);
-                }
-
-                return Ok(MiddlewareAction::Stop(not_modified));
+                response.set_header("ETag", &etag);
+                return Ok(MiddlewareAction::Continue);
             }
         }
 

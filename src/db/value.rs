@@ -306,7 +306,13 @@ impl ToSql for SqlParam {
                     return Err(out_of_range(s, ty))
                 }
                 Type::FLOAT4 | Type::FLOAT8 => {
-                    let f: f64 = s.parse().map_err(|_| out_of_range(s, ty))?;
+                    // A huge int parses to `inf`; that is out of range, not
+                    // the float infinity.
+                    let f: f64 = s
+                        .parse()
+                        .ok()
+                        .filter(|f: &f64| f.is_finite())
+                        .ok_or_else(|| out_of_range(s, ty))?;
                     bind_float(f, ty, out).ok_or_else(|| out_of_range(s, ty))?;
                 }
                 _ => return Err(self.mismatch(ty)),
@@ -431,7 +437,7 @@ fn bind_int(i: i64, ty: &Type, out: &mut BytesMut) -> Option<Result<(), BoxErr>>
             Ok(v) => out.put_u32(v),
             Err(_) => return range(),
         },
-        Type::FLOAT4 => out.put_f32(i as f32),
+        Type::FLOAT4 => out.put_f32(i as f32), // |i64| < f32::MAX: always finite
         Type::FLOAT8 => out.put_f64(i as f64),
         Type::NUMERIC => return Some(numeric_to_sql(&i.to_string(), out)),
         _ => return None,
@@ -442,6 +448,8 @@ fn bind_int(i: i64, ty: &Type, out: &mut BytesMut) -> Option<Result<(), BoxErr>>
 /// `None` = type mismatch.
 fn bind_float(f: f64, ty: &Type, out: &mut BytesMut) -> Option<()> {
     match *ty {
+        // A finite value beyond f32's range is out of range, not infinity.
+        Type::FLOAT4 if f.is_finite() && (f as f32).is_infinite() => return None,
         Type::FLOAT4 => out.put_f32(f as f32),
         Type::FLOAT8 => out.put_f64(f),
         _ => return None,
@@ -727,6 +735,9 @@ fn numeric_from_sql(buf: &[u8]) -> Result<String, BoxErr> {
         let mut d = weight + 1;
         while written < dscale {
             let g = digit(d);
+            if g > 9999 {
+                return Err("invalid numeric digit".into());
+            }
             let take = (dscale - written).min(4);
             let mut four = [0u8; 4];
             for (k, div) in [1000, 100, 10, 1].into_iter().enumerate() {
@@ -806,6 +817,10 @@ fn parse_iso(s: &str) -> Option<Iso> {
         if i < b.len() {
             if matches!(b[i], b'T' | b't' | b' ') {
                 i += 1;
+                // A separator must be followed by a time (`2024-01-01T`).
+                if i == b.len() {
+                    return None;
+                }
             } else {
                 return None;
             }
@@ -848,10 +863,17 @@ fn parse_iso(s: &str) -> Option<Iso> {
                 micros = us;
             }
         }
-        if mm > 59 || ss > 60 || hh > 24 || (hh == 24 && (mm, ss, micros) != (0, 0, 0)) {
+        // `ss == 60` (a leap second) rolls into the next minute, as in
+        // Postgres, but the result must still be a time of day: at most
+        // 24:00:00 (`23:59:60.5` and `24:00:00.1` are out of range).
+        if mm > 59 || ss > 60 || hh > 24 || (ss == 60 && micros != 0) {
             return None;
         }
-        time = Some(((hh * 60 + mm) * 60 + ss) * 1_000_000 + micros);
+        let t = ((hh * 60 + mm) * 60 + ss) * 1_000_000 + micros;
+        if t > 86_400_000_000 {
+            return None;
+        }
+        time = Some(t);
         if b.get(i) == Some(&b' ') {
             i += 1;
         }
@@ -1036,6 +1058,8 @@ pub(crate) fn decode_cell<'a>(ty: &Type, buf: &'a [u8]) -> Result<Option<Cell<'a
             i32::MIN => Cell::Str("-infinity"),
             _ => Cell::Text(chrono::NaiveDate::from_sql(ty, buf)?.to_string()),
         },
+        // Postgres allows `24:00:00`, which chrono's NaiveTime cannot hold.
+        Type::TIME if be_i64(buf)? == 86_400_000_000 => Cell::Str("24:00:00"),
         Type::TIME => Cell::Text(chrono::NaiveTime::from_sql(ty, buf)?.to_string()),
         Type::NUMERIC => Cell::Text(numeric_from_sql(buf)?),
         Type::INTERVAL => Cell::Text(interval_text(buf)?),
@@ -1559,5 +1583,50 @@ mod tests {
         assert!(parse_iso("2024-02-30").is_none());
         assert!(parse_iso("nonsense").is_none());
         assert_eq!(parse_iso("-infinity"), Some(Iso::NegInf));
+    }
+
+    #[test]
+    fn iso_edge_cases() {
+        assert!(parse_iso("2024-01-01T").is_none());
+        assert!(parse_iso("2024-01-01 ").is_some()); // trimmed: date only
+        assert!(parse_iso("23:59:60.5").is_none());
+        assert!(parse_iso("24:00:00.1").is_none());
+        assert!(parse_iso("24:00:01").is_none());
+        assert_eq!(
+            parse_iso("23:59:60"),
+            Some(Iso::Finite {
+                date: None,
+                time: Some(86_400_000_000),
+                offset: None
+            })
+        );
+        assert!(parse_iso("12:30:60").is_some());
+    }
+
+    #[test]
+    fn time_24_decodes() {
+        let buf = 86_400_000_000i64.to_be_bytes();
+        match decode_cell(&Type::TIME, &buf).unwrap() {
+            Some(Cell::Str(s)) => assert_eq!(s, "24:00:00"),
+            _ => panic!("24:00:00 did not decode"),
+        }
+    }
+
+    #[test]
+    fn float_overflow_is_out_of_range() {
+        let mut out = BytesMut::new();
+        assert!(bind_float(1e300, &Type::FLOAT4, &mut out).is_none());
+        assert!(bind_float(f64::INFINITY, &Type::FLOAT4, &mut out).is_some());
+        let big = SqlParam::BigInt("9".repeat(400));
+        let mut out = BytesMut::new();
+        assert!(big.to_sql(&Type::FLOAT8, &mut out).is_err());
+    }
+
+    #[test]
+    fn numeric_rejects_bad_fraction_digit() {
+        // ndigits=1, weight=-1, sign=+, dscale=4, digit=10000 (invalid)
+        let mut buf = vec![0, 1, 0xff, 0xff, 0, 0, 0, 4];
+        buf.extend_from_slice(&10000u16.to_be_bytes());
+        assert!(numeric_from_sql(&buf).is_err());
     }
 }

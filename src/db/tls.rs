@@ -52,7 +52,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme,
 };
-use sha2::{Digest, Sha256, Sha384, Sha512};
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_postgres::config::{Host, SslMode as PgSslMode};
 use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
@@ -642,6 +642,7 @@ fn der_tlv(buf: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 
 #[derive(Debug, PartialEq, Eq)]
 enum CbHash {
+    Sha224,
     Sha256,
     Sha384,
     Sha512,
@@ -673,11 +674,14 @@ fn cb_hash(cert_der: &[u8]) -> Option<CbHash> {
     }
     let (prefix, last) = oid.split_at(oid.len().checked_sub(1)?);
     match (prefix, last[0]) {
-        // md5 / sha1 / sha256 / sha224 WithRSAEncryption
-        (RSA, 0x04 | 0x05 | 0x0b | 0x0e) => Some(CbHash::Sha256),
+        // md5 / sha1 / sha256 WithRSAEncryption (RFC 5929 §4.1: MD5 and SHA-1
+        // upgrade to SHA-256; any other hash is used as is, like PostgreSQL).
+        (RSA, 0x04 | 0x05 | 0x0b) => Some(CbHash::Sha256),
+        (RSA, 0x0e) => Some(CbHash::Sha224),
         (RSA, 0x0c) => Some(CbHash::Sha384),
         (RSA, 0x0d) => Some(CbHash::Sha512),
-        (ECDSA_SHA2, 0x01 | 0x02) => Some(CbHash::Sha256),
+        (ECDSA_SHA2, 0x01) => Some(CbHash::Sha224),
+        (ECDSA_SHA2, 0x02) => Some(CbHash::Sha256),
         (ECDSA_SHA2, 0x03) => Some(CbHash::Sha384),
         (ECDSA_SHA2, 0x04) => Some(CbHash::Sha512),
         _ => None,
@@ -686,6 +690,7 @@ fn cb_hash(cert_der: &[u8]) -> Option<CbHash> {
 
 fn tls_server_end_point(cert_der: &[u8]) -> Option<Vec<u8>> {
     Some(match cb_hash(cert_der)? {
+        CbHash::Sha224 => Sha224::digest(cert_der).to_vec(),
         CbHash::Sha256 => Sha256::digest(cert_der).to_vec(),
         CbHash::Sha384 => Sha384::digest(cert_der).to_vec(),
         CbHash::Sha512 => Sha512::digest(cert_der).to_vec(),

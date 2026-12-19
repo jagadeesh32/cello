@@ -322,8 +322,12 @@ impl CommandBus {
 
     /// Dispatch a command to its registered handler.
     pub fn dispatch(&self, command: &Command) -> Result<CommandResult, CqrsError> {
-        let handlers = self.handlers.read();
-        match handlers.get(&command.command_type) {
+        // Clone the handler out and release the lock before running it: a
+        // handler that registers or dispatches would otherwise deadlock
+        // (parking_lot locks are not reentrant), and a slow one would block
+        // every `register`.
+        let handler = self.handlers.read().get(&command.command_type).cloned();
+        match handler {
             Some(handler) => {
                 self.metrics.record_command_processed();
                 let result = handler(command);
@@ -417,8 +421,8 @@ impl QueryBus {
 
     /// Execute a query through its registered handler.
     pub fn execute(&self, query: &QueryDef) -> Result<QueryResult, CqrsError> {
-        let handlers = self.handlers.read();
-        match handlers.get(&query.query_type) {
+        let handler = self.handlers.read().get(&query.query_type).cloned();
+        match handler {
             Some(handler) => {
                 self.metrics.record_query_processed();
                 let result = handler(query);
@@ -568,6 +572,24 @@ impl CqrsMetrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handler_may_use_the_bus_reentrantly() {
+        let bus = Arc::new(CommandBus::new());
+        let inner = Arc::clone(&bus);
+        bus.register("outer", move |_c: &Command| {
+            // Registering from inside a handler used to deadlock.
+            inner.register("late", |_c: &Command| {
+                CommandResult::Success(serde_json::json!(1))
+            });
+            CommandResult::Success(serde_json::json!(null))
+        });
+        let res = bus
+            .dispatch(&Command::new("outer", serde_json::json!({})))
+            .unwrap();
+        assert!(res.is_success());
+        assert!(bus.has_handler("late"));
+    }
 
     // ---------- CqrsConfig Tests ----------
 

@@ -234,7 +234,7 @@ def documentation(request):
     """API documentation endpoint"""
     return {
         "title": "Cello Advanced Middleware API",
-        "version": "1.4.1",
+        "version": "1.5.0",
         "features": {
             "dependency_injection": {
                 "description": "Decorator-based dependency injection",

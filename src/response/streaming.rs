@@ -79,11 +79,9 @@ impl StreamItem {
 
 /// A streaming response with backpressure support.
 pub struct StreamingResponse {
-    /// Receiver for stream items
+    /// Receiver for stream items. Only the `StreamProducer` holds a sender,
+    /// so dropping the producer without `finish()` closes the stream.
     receiver: mpsc::Receiver<StreamItem>,
-    /// Sender for producing items (kept for ownership)
-    #[allow(dead_code)]
-    sender: Option<mpsc::Sender<StreamItem>>,
     /// Whether the stream is complete
     complete: Arc<AtomicBool>,
     /// Total bytes sent
@@ -103,7 +101,6 @@ impl StreamingResponse {
 
         let response = Self {
             receiver,
-            sender: Some(sender.clone()),
             complete: complete.clone(),
             bytes_sent: bytes_sent.clone(),
             content_type: "application/octet-stream".to_string(),
@@ -429,9 +426,11 @@ pub fn sse_event(event: Option<&str>, data: &str, id: Option<&str>) -> String {
         output.push_str(&format!("id: {}\n", event_id.replace(['\r', '\n'], "")));
     }
 
-    // Data can be multi-line
-    for line in data.lines() {
-        output.push_str(&format!("data: {line}\n"));
+    // Data can be multi-line; split on bare \r too (see `sse_data_lines`).
+    for line in crate::sse::sse_data_lines(data) {
+        output.push_str("data: ");
+        output.push_str(line);
+        output.push('\n');
     }
 
     output.push('\n');
@@ -497,6 +496,20 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_stream_ends_when_producer_dropped() {
+        use futures_util::StreamExt;
+        let (mut resp, producer) = StreamingResponse::new(4);
+        producer.send(&b"a"[..]).await.unwrap();
+        drop(producer); // no finish()
+        assert_eq!(
+            resp.next().await.unwrap().unwrap(),
+            Bytes::from_static(b"a")
+        );
+        assert!(resp.next().await.is_none());
+        assert!(resp.is_complete());
+    }
 
     #[test]
     fn test_stream_item() {

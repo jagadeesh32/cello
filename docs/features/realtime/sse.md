@@ -167,6 +167,48 @@ X-Accel-Buffering: no
 
 ---
 
+## Live Streaming with `Response.stream_channel` (1.5.0)
+
+`Response.sse(stream)` sends events that are all ready when the handler
+returns. To send events **as they happen** (progress, notifications, LLM
+tokens), use a channel: return the response at once and keep writing from a
+task on the event loop.
+
+```python
+import asyncio
+from cello import App, Response
+
+app = App()
+
+@app.get("/progress")
+async def progress(request):
+    response, writer = Response.stream_channel()   # text/event-stream by default
+
+    async def produce():
+        try:
+            for pct in range(0, 101, 10):
+                if not await writer.send(f"data: {pct}\n\n"):
+                    break                  # the client disconnected
+                await asyncio.sleep(0.5)
+        finally:
+            writer.close()                 # ends the response
+
+    asyncio.get_running_loop().create_task(produce())
+    return response
+```
+
+- `await writer.send(str | bytes)` returns `False` once the client has gone,
+  so the producer can stop.
+- The channel is bounded (`buffer=64` chunks): a slow client makes `send` wait
+  instead of buffering without limit.
+- Compression, ETag and the response cache leave streamed bodies alone.
+- `Response.stream_channel(content_type=..., status=..., buffer=...)` works for
+  any streamed content type, not only SSE.
+
+`cello.agent` uses this for `Agent.stream()`.
+
+---
+
 ## Event Types
 
 Named event types let the client listen for specific categories of events:

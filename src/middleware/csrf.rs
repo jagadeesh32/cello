@@ -26,10 +26,38 @@ fn secure_compare(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
+/// Split an `Origin`/`Referer` value into `(scheme, authority)`, both
+/// lower-cased. Only `http`/`https` URLs with a non-empty authority qualify: a
+/// scheme-less value, `null`, `file://` etc. return `None` (never same-origin).
+///
+/// `https://Example.com:8443/login?x=1` -> `("https", "example.com:8443")`
+fn parse_origin(value: &str) -> Option<(&'static str, String)> {
+    let value = value.trim();
+    let (scheme, rest) = value.split_once("://")?;
+    let scheme = if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else {
+        return None;
+    };
+    let authority = match rest.find(['/', '?', '#']) {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    // Userinfo (`user@host`) has no place in an Origin and would confuse the
+    // host comparison.
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    Some((scheme, authority.to_ascii_lowercase()))
+}
+
 /// Extract the `host[:port]` authority from a URL-ish string, stripping the scheme
-/// and any path/query/fragment. Used for exact same-origin comparison.
+/// and any path/query/fragment.
 ///
 /// `https://example.com:8443/login?x=1` -> `example.com:8443`
+#[cfg(test)]
 #[inline]
 fn origin_authority(value: &str) -> &str {
     let without_scheme = value
@@ -472,38 +500,66 @@ impl CsrfMiddleware {
     /// match *exactly*. Earlier versions used `starts_with`/`contains`, which allowed
     /// `example.com.evil.com` (Origin) or `evil.com/?x=example.com` (Referer) to pass.
     fn validate_origin(&self, request: &Request) -> bool {
+        match self.request_origin(request) {
+            Some(origin) => self.origin_ok(request, origin),
+            // No origin or referer - reject for unsafe methods
+            None => false,
+        }
+    }
+
+    /// The `Origin` header, else the `Referer`, parsed. `Some(None)` = a
+    /// header is present but is not an http(s) URL (e.g. `null`).
+    fn request_origin(&self, request: &Request) -> Option<Option<(&'static str, String)>> {
+        request
+            .headers
+            .get("origin")
+            .or_else(|| request.headers.get("referer"))
+            .map(|v| parse_origin(v))
+    }
+
+    /// Whether a parsed origin is acceptable: in the configured allow-list
+    /// (scheme + authority), or — without a list — the request's own host. The
+    /// scheme must be https when the request is known to be secure.
+    fn origin_ok(&self, request: &Request, origin: Option<(&'static str, String)>) -> bool {
+        let Some((scheme, authority)) = origin else {
+            return false;
+        };
+        if !self.config.allowed_origins.is_empty() {
+            return self
+                .config
+                .allowed_origins
+                .iter()
+                .filter_map(|o| parse_origin(o))
+                .any(|(s, a)| s == scheme && a == authority);
+        }
+        self.same_origin(request, scheme, &authority)
+    }
+
+    fn same_origin(&self, request: &Request, scheme: &str, authority: &str) -> bool {
         let host = match request.headers.get("host") {
             // Empty Host cannot be verified against; reject rather than match "".
-            Some(h) if !h.is_empty() => h.as_str(),
+            Some(h) if !h.is_empty() => h,
             _ => return false,
         };
-
-        // Check Origin header first (most reliable — set by the browser, not spoofable
-        // from script for cross-origin requests).
-        if let Some(origin) = request.headers.get("origin") {
-            if !self.config.allowed_origins.is_empty() {
-                // Exact full-origin match against the configured allow-list.
-                return self.config.allowed_origins.iter().any(|o| o == origin);
-            }
-            // Same-origin: the Origin authority must equal the Host exactly.
-            return origin_authority(origin) == host;
+        // An http:// page must not pass for an https site (a network attacker
+        // can inject one). The scheme is only known behind a trusted proxy.
+        if request.is_secure() && scheme != "https" {
+            return false;
         }
+        authority == host.to_ascii_lowercase()
+    }
 
-        // Fall back to Referer header.
-        if let Some(referer) = request.headers.get("referer") {
-            let ref_authority = origin_authority(referer);
-            if !self.config.allowed_origins.is_empty() {
-                return self
-                    .config
-                    .allowed_origins
-                    .iter()
-                    .any(|o| origin_authority(o) == ref_authority);
+    /// Token methods with an allow-list: an Origin/Referer, when sent, must be
+    /// this site or an allowed origin.
+    fn origin_allowed_if_present(&self, request: &Request) -> bool {
+        match self.request_origin(request) {
+            None => true,
+            Some(None) => false,
+            Some(Some((scheme, authority))) => {
+                self.same_origin(request, scheme, &authority)
+                    || self.origin_ok(request, Some((scheme, authority.clone())))
             }
-            return ref_authority == host;
         }
-
-        // No origin or referer - reject for unsafe methods
-        false
     }
 
     /// Build cookie header value.
@@ -531,6 +587,11 @@ impl Default for CsrfMiddleware {
 
 impl Middleware for CsrfMiddleware {
     fn before(&self, request: &mut Request) -> MiddlewareResult {
+        // Skipped paths get neither validation nor a token.
+        if self.should_skip(&request.path) {
+            return Ok(MiddlewareAction::Continue);
+        }
+
         // Skip for safe methods
         if self.is_safe_method(&request.method) {
             // Token for forms/AJAX rendered by this response.
@@ -545,11 +606,6 @@ impl Middleware for CsrfMiddleware {
                 self.config.context_key.clone(),
                 serde_json::Value::String(token),
             );
-            return Ok(MiddlewareAction::Continue);
-        }
-
-        // Skip for configured paths
-        if self.should_skip(&request.path) {
             return Ok(MiddlewareAction::Continue);
         }
 
@@ -599,6 +655,15 @@ impl Middleware for CsrfMiddleware {
             }
         };
 
+        // An explicit origin allow-list also applies to the token methods: a
+        // browser request from an origin outside it (and not this site) is
+        // refused even with a valid token. Requests without Origin/Referer
+        // (non-browser clients) rely on the token alone.
+        let valid = valid
+            && (matches!(self.config.method, CsrfMethod::OriginCheck)
+                || self.config.allowed_origins.is_empty()
+                || self.origin_allowed_if_present(request));
+
         if !valid {
             return Err(MiddlewareError::forbidden("CSRF token validation failed"));
         }
@@ -607,6 +672,25 @@ impl Middleware for CsrfMiddleware {
     }
 
     fn after(&self, request: &Request, response: &mut Response) -> MiddlewareResult {
+        if self.should_skip(&request.path) {
+            return Ok(MiddlewareAction::Continue);
+        }
+        // The session id is about to be regenerated (login / privilege
+        // change): rotate the synchronizer token with it, so a token observed
+        // before login is useless afterwards.
+        if !matches!(self.config.method, CsrfMethod::OriginCheck) && response.status < 400 {
+            if let Some(handle) = request.session.as_ref() {
+                let mut st = handle.lock();
+                if st.regeneration_pending() {
+                    let token = self.new_token();
+                    st.data.set(SESSION_KEY, &token);
+                    st.modified = true;
+                    drop(st);
+                    response.append_header("Set-Cookie", &self.build_cookie(&token));
+                    return Ok(MiddlewareAction::Continue);
+                }
+            }
+        }
         // Set CSRF cookie for safe methods
         if self.is_safe_method(&request.method) {
             if let Some(token) = request.context.get(&self.config.context_key) {
@@ -619,6 +703,9 @@ impl Middleware for CsrfMiddleware {
                 }
             }
         } else if !matches!(self.config.method, CsrfMethod::OriginCheck) && response.status < 400 {
+            // (Skipped paths returned above: there the cookie was never
+            // checked against a submitted token, and binding it would let a
+            // planted cookie become the session's CSRF token.)
             // An unsafe request that passed the double-submit check (its token
             // equals the cookie): bind that token to the session it may create.
             if let Some(cookie) = self.get_cookie_token(request) {
@@ -808,6 +895,110 @@ mod tests {
         );
         // No scheme -> value is already an authority (Host header form).
         assert_eq!(origin_authority("example.com:80"), "example.com:80");
+    }
+
+    fn post(origin: Option<&str>) -> Request {
+        let mut req = Request::new("POST", "/f");
+        req.headers.insert("host".into(), "example.com".into());
+        if let Some(o) = origin {
+            req.headers.insert("origin".into(), o.into());
+        }
+        req
+    }
+
+    #[test]
+    fn test_origin_check_requires_http_scheme() {
+        let mw = CsrfMiddleware::with_config(CsrfConfig::new().origin_check());
+        assert!(mw.validate_origin(&post(Some("https://example.com"))));
+        assert!(mw.validate_origin(&post(Some("https://EXAMPLE.com"))));
+        // Scheme-less, null, other schemes never match.
+        assert!(!mw.validate_origin(&post(Some("example.com"))));
+        assert!(!mw.validate_origin(&post(Some("null"))));
+        assert!(!mw.validate_origin(&post(Some("ftp://example.com"))));
+        assert!(!mw.validate_origin(&post(Some("https://evil@example.com"))));
+    }
+
+    #[test]
+    fn test_allowed_origins_compare_scheme() {
+        let mw = CsrfMiddleware::with_config(
+            CsrfConfig::new()
+                .origin_check()
+                .allowed_origin("https://app.example.com"),
+        );
+        assert!(mw.validate_origin(&post(Some("https://app.example.com"))));
+        assert!(!mw.validate_origin(&post(Some("http://app.example.com"))));
+        let mut r = post(None);
+        r.headers
+            .insert("referer".into(), "http://app.example.com/x".into());
+        assert!(!mw.validate_origin(&r));
+    }
+
+    #[test]
+    fn test_allowed_origins_enforced_in_double_submit() {
+        let mw = CsrfMiddleware::with_config(
+            CsrfConfig::new()
+                .cookie_secure(false)
+                .cookie_name("csrf")
+                .allowed_origin("https://app.example.com"),
+        );
+        let tok = "a".repeat(64);
+        let with = |origin: Option<&str>| {
+            let mut r = post(origin);
+            r.headers.insert("cookie".into(), format!("csrf={tok}"));
+            r.headers.insert("x-csrf-token".into(), tok.clone());
+            r
+        };
+        assert!(mw.before(&mut with(None)).is_ok());
+        assert!(mw
+            .before(&mut with(Some("https://app.example.com")))
+            .is_ok());
+        assert!(mw.before(&mut with(Some("https://example.com"))).is_ok());
+        assert!(mw.before(&mut with(Some("https://evil.com"))).is_err());
+        assert!(mw.before(&mut with(Some("null"))).is_err());
+    }
+
+    #[test]
+    fn test_skipped_path_issues_no_token() {
+        let mw = CsrfMiddleware::with_config(CsrfConfig::new().skip_path("/hook"));
+        let mut req = Request::new("GET", "/hook");
+        mw.before(&mut req).unwrap();
+        assert!(!req.context.contains_key("csrf_token"));
+        let mut resp = Response::new(200);
+        mw.after(&req, &mut resp).unwrap();
+        assert!(resp.extra_headers().is_empty());
+    }
+
+    #[test]
+    fn test_token_rotated_on_session_regeneration() {
+        use crate::middleware::session::{SessionData, SessionMiddleware, SessionStore};
+        let store = crate::middleware::session::InMemorySessionStore::new();
+        let mut data = SessionData::new();
+        data.set(SESSION_KEY, "old-token");
+        store.set("sid", data, Duration::from_secs(60));
+        let sessions = SessionMiddleware::with_store(store);
+        let mw = CsrfMiddleware::with_config(CsrfConfig::new().cookie_secure(false));
+
+        let mut req = Request::new("GET", "/");
+        req.headers.insert("cookie".into(), "session_id=sid".into());
+        sessions.before(&mut req).unwrap();
+        mw.before(&mut req).unwrap();
+        // The handler logs the user in.
+        req.session.as_ref().unwrap().lock().data.set("user_id", 1);
+        let mut resp = Response::new(200);
+        mw.after(&req, &mut resp).unwrap();
+        let new = req
+            .session
+            .as_ref()
+            .unwrap()
+            .lock()
+            .data
+            .get_string(SESSION_KEY)
+            .unwrap();
+        assert_ne!(new, "old-token");
+        assert!(resp
+            .extra_headers()
+            .iter()
+            .any(|(k, v)| k == "Set-Cookie" && v.contains(&new)));
     }
 
     #[test]

@@ -173,9 +173,16 @@ fn closed_error() -> PyErr {
     pyo3::exceptions::PyConnectionError::new_err("WebSocket is closed")
 }
 
-/// A negative, NaN, infinite or absurdly large timeout means "wait".
-fn timeout_duration(timeout: Option<f64>) -> Option<std::time::Duration> {
-    timeout.and_then(|t| std::time::Duration::try_from_secs_f64(t.max(0.0)).ok())
+/// `None`, an infinite or absurdly large timeout means "wait"; a negative or
+/// NaN one is a `ValueError` (it used to time out immediately).
+fn timeout_duration(timeout: Option<f64>) -> PyResult<Option<std::time::Duration>> {
+    match timeout {
+        None => Ok(None),
+        Some(t) if t.is_nan() || t < 0.0 => Err(pyo3::exceptions::PyValueError::new_err(
+            "timeout must be a non-negative number",
+        )),
+        Some(t) => Ok(std::time::Duration::try_from_secs_f64(t).ok()),
+    }
 }
 
 /// A WebSocket connection, passed to `@app.websocket(path)` handlers.
@@ -241,7 +248,7 @@ impl WebSocket {
         forbid_on_event_loop(py, "recv", "arecv")?;
         let inbound = live.inbound.clone();
         let runtime = live.runtime.clone();
-        let timeout = timeout_duration(timeout);
+        let timeout = timeout_duration(timeout)?;
         Ok(py.allow_threads(move || runtime.block_on(next_message(inbound, timeout))))
     }
 
@@ -253,7 +260,7 @@ impl WebSocket {
             return crate::async_bridge::ready(py, py.None());
         };
         let inbound = live.inbound.clone();
-        let timeout = timeout_duration(timeout);
+        let timeout = timeout_duration(timeout)?;
         crate::async_bridge::future_into_py(
             py,
             async move { Ok(next_message(inbound, timeout).await) },
@@ -363,7 +370,17 @@ pub fn is_upgrade_request(headers: &hyper::HeaderMap) -> bool {
 /// credentials. A browser handshake is accepted when it is same-origin (the
 /// `Origin` authority equals `host`) or its origin is in `allowed` (`"*"`
 /// allows any).
-pub fn origin_allowed(origin: Option<&str>, host: Option<&str>, allowed: &[String]) -> bool {
+///
+/// `secure` is the request's scheme when known (`Some(true)` = https, from a
+/// trusted proxy's `X-Forwarded-Proto`): a same-host origin must then use
+/// the same scheme (`http://host` cannot open a socket on `https://host`).
+/// With `None` the scheme cannot be told and only the host is compared.
+pub fn origin_allowed(
+    origin: Option<&str>,
+    host: Option<&str>,
+    allowed: &[String],
+    secure: Option<bool>,
+) -> bool {
     let Some(origin) = origin.map(str::trim) else {
         return true;
     };
@@ -373,9 +390,16 @@ pub fn origin_allowed(origin: Option<&str>, host: Option<&str>, allowed: &[Strin
     {
         return true;
     }
-    let authority = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("http://"));
+    let (authority, origin_secure) = match origin.get(..8) {
+        Some(p) if p.eq_ignore_ascii_case("https://") => (Some(&origin[8..]), true),
+        _ => match origin.get(..7) {
+            Some(p) if p.eq_ignore_ascii_case("http://") => (Some(&origin[7..]), false),
+            _ => (None, false),
+        },
+    };
+    if secure.is_some_and(|s| s != origin_secure) {
+        return false;
+    }
     match (authority, host) {
         (Some(a), Some(h)) => !h.is_empty() && a.eq_ignore_ascii_case(h.trim()),
         _ => false,
@@ -588,36 +612,73 @@ pub struct WebSocketRoute {
 
 /// WebSocket handler registry.
 pub struct WebSocketRegistry {
+    /// Literal paths (exact lookup).
     handlers: Arc<RwLock<HashMap<String, WebSocketRoute>>>,
+    /// Paths with `{param}` segments, matched like HTTP routes.
+    patterns: Arc<RwLock<matchit::Router<WebSocketRoute>>>,
+    /// Registered pattern strings, so a re-registration replaces (rebuild).
+    pattern_list: Arc<RwLock<Vec<(String, WebSocketRoute)>>>,
 }
 
 impl WebSocketRegistry {
     pub fn new() -> Self {
         WebSocketRegistry {
             handlers: Arc::new(RwLock::new(HashMap::new())),
+            patterns: Arc::new(RwLock::new(matchit::Router::new())),
+            pattern_list: Arc::new(RwLock::new(Vec::new())),
         }
     }
 
     pub fn register(&self, path: &str, handler: PyObject, allowed_origins: Vec<String>) {
-        self.handlers.write().insert(
-            path.to_string(),
-            WebSocketRoute {
-                handler,
-                allowed_origins: Arc::new(allowed_origins),
-            },
-        );
+        let route = WebSocketRoute {
+            handler,
+            allowed_origins: Arc::new(allowed_origins),
+        };
+        if !path.contains('{') {
+            self.handlers.write().insert(path.to_string(), route);
+            return;
+        }
+        let pattern = crate::router::Router::convert_path_params(path);
+        let mut list = self.pattern_list.write();
+        list.retain(|(p, _)| *p != pattern);
+        list.push((pattern, route));
+        // matchit cannot replace a route: rebuild from the list.
+        let mut router = matchit::Router::new();
+        for (p, r) in list.iter() {
+            if let Err(e) = router.insert(p.clone(), r.clone()) {
+                eprintln!("[cello] WebSocket route {p} not registered: {e}");
+            }
+        }
+        *self.patterns.write() = router;
     }
 
+    /// The route for an exact path (no `{param}` matching).
     pub fn get(&self, path: &str) -> Option<WebSocketRoute> {
         self.handlers.read().get(path).cloned()
     }
 
+    /// The route for `path` and its path parameters: literal paths first,
+    /// then `{param}` patterns.
+    pub fn lookup(&self, path: &str) -> Option<(WebSocketRoute, HashMap<String, String>)> {
+        if let Some(route) = self.handlers.read().get(path) {
+            return Some((route.clone(), HashMap::new()));
+        }
+        let patterns = self.patterns.read();
+        let matched = patterns.at(path).ok()?;
+        let params = matched
+            .params
+            .iter()
+            .map(|(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        Some((matched.value.clone(), params))
+    }
+
     pub fn contains(&self, path: &str) -> bool {
-        self.handlers.read().contains_key(path)
+        self.lookup(path).is_some()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.handlers.read().is_empty()
+        self.handlers.read().is_empty() && self.pattern_list.read().is_empty()
     }
 }
 
@@ -631,6 +692,8 @@ impl Clone for WebSocketRegistry {
     fn clone(&self) -> Self {
         WebSocketRegistry {
             handlers: self.handlers.clone(),
+            patterns: self.patterns.clone(),
+            pattern_list: self.pattern_list.clone(),
         }
     }
 }
@@ -655,50 +718,115 @@ mod tests {
     }
 
     #[test]
+    fn timeout_validation() {
+        pyo3::prepare_freethreaded_python();
+        assert!(timeout_duration(Some(-1.0)).is_err());
+        assert!(timeout_duration(Some(f64::NAN)).is_err());
+        assert_eq!(timeout_duration(None).unwrap(), None);
+        assert_eq!(timeout_duration(Some(f64::INFINITY)).unwrap(), None);
+        assert_eq!(
+            timeout_duration(Some(0.5)).unwrap(),
+            Some(std::time::Duration::from_millis(500))
+        );
+    }
+
+    #[test]
+    fn registry_matches_params() {
+        pyo3::prepare_freethreaded_python();
+        let reg = WebSocketRegistry::new();
+        Python::with_gil(|py| {
+            reg.register("/ws/{room}", py.None(), vec![]);
+            reg.register("/ws/lobby", py.None(), vec![]);
+        });
+        let (_, params) = reg.lookup("/ws/abc").unwrap();
+        assert_eq!(params.get("room").map(String::as_str), Some("abc"));
+        assert!(reg.lookup("/ws/lobby").unwrap().1.is_empty());
+        assert!(reg.lookup("/other").is_none());
+        assert!(!reg.is_empty());
+    }
+
+    #[test]
     fn origin_check() {
         let none: Vec<String> = Vec::new();
         // Non-browser client.
-        assert!(origin_allowed(None, Some("example.com"), &none));
+        assert!(origin_allowed(None, Some("example.com"), &none, None));
         // Same-origin.
         assert!(origin_allowed(
             Some("https://example.com"),
             Some("example.com"),
-            &none
+            &none,
+            None
         ));
         assert!(origin_allowed(
             Some("http://localhost:8000"),
             Some("localhost:8000"),
-            &none
+            &none,
+            None
         ));
         // Cross-site.
         assert!(!origin_allowed(
             Some("https://evil.com"),
             Some("example.com"),
-            &none
+            &none,
+            None
         ));
         assert!(!origin_allowed(
             Some("https://example.com.evil.com"),
             Some("example.com"),
-            &none
+            &none,
+            None
         ));
-        assert!(!origin_allowed(Some("null"), Some("example.com"), &none));
-        assert!(!origin_allowed(Some("https://example.com"), None, &none));
+        assert!(!origin_allowed(
+            Some("null"),
+            Some("example.com"),
+            &none,
+            None
+        ));
+        assert!(!origin_allowed(
+            Some("https://example.com"),
+            None,
+            &none,
+            None
+        ));
         // Allow-list.
         let list = vec!["https://app.example.com".to_string()];
         assert!(origin_allowed(
             Some("https://app.example.com"),
             Some("api.example.com"),
-            &list
+            &list,
+            None
         ));
         assert!(!origin_allowed(
             Some("https://other.example.com"),
             Some("api.example.com"),
-            &list
+            &list,
+            None
         ));
         assert!(origin_allowed(
             Some("https://x.test"),
             Some("y"),
-            &["*".to_string()]
+            &["*".to_string()],
+            None
+        ));
+        // Scheme: when the request is known to be https, an http origin on
+        // the same host is refused; unknown scheme compares the host only.
+        assert!(!origin_allowed(
+            Some("http://example.com"),
+            Some("example.com"),
+            &none,
+            Some(true)
+        ));
+        assert!(origin_allowed(
+            Some("https://example.com"),
+            Some("example.com"),
+            &none,
+            Some(true)
+        ));
+        assert!(origin_allowed(
+            Some("HTTP://example.com"),
+            Some("example.com"),
+            &none,
+            None
         ));
     }
 

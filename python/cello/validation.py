@@ -33,12 +33,25 @@ def _validate_pydantic_params(pydantic_params, request, kwargs):
             instance = model.model_validate(json_body)
             kwargs[name] = instance
         except ValidationError as e:
-            for err in e.errors():
-                errors.append(err)
+            errors.extend(_pydantic_errors(e))
         except Exception as e:
             errors.append({"loc": [name], "msg": str(e), "type": "unknown"})
 
     return kwargs, errors
+
+
+def _pydantic_errors(e) -> list:
+    """A Pydantic ``ValidationError``'s errors as plain JSON data.
+
+    ``e.errors()`` can hold the raw exception a custom validator raised (in
+    ``ctx["error"]``), which made the 400/422 response fail to serialize and
+    turn into a 500. ``e.json()`` stringifies those.
+    """
+    import json as _json
+    try:
+        return _json.loads(e.json(include_url=False))
+    except TypeError:  # older Pydantic without include_url
+        return _json.loads(e.json())
 
 
 def _coerce_body(model, data):
@@ -47,13 +60,64 @@ def _coerce_body(model, data):
         if HAS_PYDANTIC and isinstance(model, type) and issubclass(model, BaseModel):
             return model.model_validate(data), None
         # Plain class / dataclass / framework DTO: construct from the mapping.
-        if isinstance(data, dict):
-            return model(**data), None
-        return model(data), None
+        # A JSON array / string / number is not a valid body for it: calling
+        # ``model(data)`` would let it land in the first constructor argument.
+        if not isinstance(data, dict):
+            return None, [{
+                "loc": ["body"],
+                "msg": f"Expected a JSON object, got {_json_type(data)}",
+                "type": "type_error.dict",
+            }]
+        return model(**data), None
     except Exception as e:  # noqa: BLE001 - surface any validation failure as 400
         if HAS_PYDANTIC and isinstance(e, ValidationError):
-            return None, e.errors()
+            return None, _pydantic_errors(e)
         return None, [{"loc": ["body"], "msg": str(e), "type": "value_error"}]
+
+
+def _json_type(value) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    return type(value).__name__
+
+
+def _param_hints(handler) -> dict:
+    """Resolved type hints of ``handler``'s parameters.
+
+    ``get_type_hints`` resolves every annotation at once, so one unresolvable
+    forward reference (``"Later"``) made it raise and silently disabled
+    validation for the whole route. Fall back to resolving each parameter on
+    its own and skipping only the ones that cannot be resolved.
+    """
+    try:
+        return get_type_hints(handler)
+    except Exception:
+        pass
+    import types
+
+    target = inspect.unwrap(handler)
+    globalns = getattr(target, "__globals__", {})
+    try:
+        raw = dict(getattr(target, "__annotations__", None) or {})
+    except Exception:
+        return {}
+    hints = {}
+    for name, ann in raw.items():
+        try:
+            hints.update(get_type_hints(
+                types.SimpleNamespace(__annotations__={name: ann}), globalns=globalns
+            ))
+        except Exception:
+            continue
+    return hints
 
 
 def _native_validator(model):
@@ -113,7 +177,7 @@ def wrap_handler_with_body(handler, model):
     target = None
     try:
         sig = inspect.signature(handler)
-        hints = get_type_hints(handler)
+        hints = _param_hints(handler)
         params = [n for n in sig.parameters if n != "request"]
         for name in params:
             if hints.get(name) is model:
@@ -179,11 +243,12 @@ def wrap_handler_with_validation(handler):
         return handler
 
     try:
-        # get_type_hints is more reliable than signature.parameters for resolved types
-        type_hints = get_type_hints(handler)
+        # Resolved per parameter: one unresolvable annotation no longer
+        # disables validation of the others.
+        type_hints = _param_hints(handler)
         sig = inspect.signature(handler)
-    except (TypeError, ValueError, NameError):
-        # If we can't inspect (e.g. built-in or unresolvable type hints), just return
+    except (TypeError, ValueError):
+        # Not inspectable (e.g. a built-in): nothing to validate.
         return handler
 
     # Identify Pydantic params
